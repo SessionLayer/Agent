@@ -1213,3 +1213,36 @@ async fn a_renewal_reconnects_without_reporting_the_node_unreachable() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Stopping the Agent closes every control channel on purpose. That is not the
+/// node becoming unreachable: an ERROR there would page on every rollout and
+/// node drain.
+#[tokio::test]
+async fn a_graceful_stop_does_not_report_the_node_unreachable() {
+    let logs = LogCapture::start();
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start(&cp).await;
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+    let (splice_addr, _) = spawn_echo_listener();
+    let (stop, task) = spawn_client(gateway_config(&gw, splice_addr), &renew);
+    gw.await_registration().await;
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("the client stops")
+        .unwrap();
+
+    assert_eq!(
+        logs.unreachable_errors(),
+        0,
+        "a graceful stop reported the node unreachable:\n{}",
+        logs.text()
+    );
+    assert!(
+        logs.text().contains("the Agent is stopping"),
+        "{}",
+        logs.text()
+    );
+}
