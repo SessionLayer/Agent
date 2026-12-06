@@ -1,6 +1,6 @@
 [package]
 name = "sessionlayer-agent"
-version = "0.0.2"
+version = "1.0.0-alpha.1"
 edition = "2021"
 rust-version = "1.97"
 description = "SessionLayer Agent - per-node outbound connector for the Zero-Trust SSH platform."
