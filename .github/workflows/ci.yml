@@ -5,6 +5,10 @@ name: ci
 on:
   push:
   pull_request:
+  # Nightly, so a newly published advisory or a yanked crate fails `gate`
+  # within a day instead of on the next unrelated push.
+  schedule:
+    - cron: "17 3 * * *"
 
 permissions:
   contents: read
