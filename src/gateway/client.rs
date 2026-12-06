@@ -157,7 +157,12 @@ impl ControlChannel {
                 .serve_once(&cred, &mut stop, &mut backoff, &mut rotating)
                 .await
             {
-                Ended::Stopped => break,
+                Ended::Stopped => {
+                    if let Some(held) = rotating.take() {
+                        held.release_for_stop();
+                    }
+                    break;
+                }
                 Ended::CredentialRotated => {
                     tracing::info!(
                         endpoint = %self.endpoint.url,
@@ -236,6 +241,10 @@ impl ControlChannel {
         let ended = self.serve_frames(&mut ws, negotiated, cred, stop).await;
         if matches!(&ended, Ended::Fault(e) if e.is_protocol_error()) {
             close_with_protocol_error(&mut ws, negotiated.version).await;
+        }
+        if matches!(ended, Ended::Stopped) {
+            registered.release_for_stop();
+            return ended;
         }
         if matches!(ended, Ended::CredentialRotated) {
             *rotating = Some(registered);
@@ -485,6 +494,7 @@ impl ControlChannel {
 
 struct Reachability<'a> {
     shared: &'a Shared,
+    stopping: bool,
 }
 
 impl<'a> Reachability<'a> {
@@ -507,13 +517,29 @@ impl<'a> Reachability<'a> {
             of = shared.total_channels,
             "control channels up"
         );
-        Self { shared }
+        Self {
+            shared,
+            stopping: false,
+        }
+    }
+
+    /// Gives this channel's place up because the Agent is stopping. Closing every
+    /// channel is then the point, not an outage, so it raises no ERROR and no
+    /// redundancy WARN: on every rollout and node drain those would page.
+    fn release_for_stop(mut self) {
+        self.stopping = true;
     }
 }
 
 impl Drop for Reachability<'_> {
     fn drop(&mut self) {
         let now = self.shared.reachable.fetch_sub(1, Ordering::SeqCst) - 1;
+        if self.stopping {
+            if now == 0 {
+                tracing::info!("every Gateway control channel is closed: the Agent is stopping");
+            }
+            return;
+        }
         if now == 0 {
             tracing::error!(
                 "ALL Gateway control channels are down - this node is UNREACHABLE. \
