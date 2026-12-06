@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use sessionlayer_agent::config::{
@@ -21,7 +21,18 @@ use sessionlayer_agent::{
     hardening, init_process, privilege, supervisor, telemetry, version, LONG_VERSION,
 };
 
-const DEFAULT_GATEWAY_SERVER_NAME: &str = "gateway";
+const EXIT_CODES: &str = "\
+Exit codes:
+  0  run stopped cleanly or --once completed; verify printed VERIFIED; update installed.
+  1  Any other failure: bad configuration, an unreadable file, a transient Control
+     Plane error, or run --verify-self refusing this binary. Retrying is safe once
+     the cause is fixed.
+  2  verify or update refused the binary. A usage error (an unknown, missing or
+     malformed flag) also exits 2; either way nothing was verified or installed.
+  3  run: generation mismatch. The Control Plane has locked this identity as a
+     possible clone. Terminal: do not restart into it.
+  4  run: the Control Plane refused this identity and it needs repair. Terminal:
+     do not restart into it.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,6 +40,7 @@ const DEFAULT_GATEWAY_SERVER_NAME: &str = "gateway";
     version = env!("CARGO_PKG_VERSION"),
     long_version = LONG_VERSION,
     about = "SessionLayer Agent - per-node outbound connector (join + renewable mTLS identity).",
+    after_help = EXIT_CODES,
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -51,6 +63,11 @@ enum Command {
 }
 
 #[derive(Debug, Parser)]
+#[command(group(ArgGroup::new("expect").multiple(true).args([
+    "expect_source_repo",
+    "expect_workflow_ref_prefix",
+    "expect_oidc_issuer",
+])))]
 struct VerifyArgs {
     #[arg(long)]
     binary: PathBuf,
@@ -66,14 +83,17 @@ struct VerifyArgs {
     expect_workflow_ref_prefix: Option<String>,
     #[arg(long)]
     expect_oidc_issuer: Option<String>,
+    /// Accept a signing certificate without certificate-transparency proof, for
+    /// a private Sigstore that runs no CT log. Only with an --expect-* identity:
+    /// the pinned SessionLayer identity always requires CT, and overriding an
+    /// --expect-* value does not relax it on its own.
+    #[arg(long, requires = "expect")]
+    no_require_ct: bool,
 }
 
 impl VerifyArgs {
     fn policy(&self) -> VerificationPolicy {
         let mut p = VerificationPolicy::sessionlayer_agent();
-        let overridden = self.expect_source_repo.is_some()
-            || self.expect_workflow_ref_prefix.is_some()
-            || self.expect_oidc_issuer.is_some();
         if let Some(x) = &self.expect_source_repo {
             p.source_repo_uri = x.clone();
         }
@@ -83,7 +103,7 @@ impl VerifyArgs {
         if let Some(x) = &self.expect_oidc_issuer {
             p.oidc_issuer = x.clone();
         }
-        if overridden {
+        if self.no_require_ct {
             p.require_certificate_transparency = false;
         }
         p
@@ -116,6 +136,8 @@ struct RunArgs {
     #[arg(long, value_enum, default_value_t = JoinMethodArg::Token)]
     join_method: JoinMethodArg,
 
+    /// Deprecated, removed in 2.0: the credential inline, where the process
+    /// table and shell history show it. Use --join-token-file.
     #[arg(long)]
     join_token: Option<String>,
     #[arg(long)]
@@ -140,10 +162,12 @@ struct RunArgs {
     #[arg(long, default_value_t = 30)]
     rpc_timeout_secs: u64,
 
-    #[arg(long, value_name = "WSS_URL")]
+    #[arg(long, value_name = "WSS_URL", requires = "gateway_server_name")]
     gateway_endpoint: Vec<String>,
     #[arg(long, value_name = "LABEL")]
     gateway_failure_domain: Vec<String>,
+    /// The name the Gateway enrolled under, which its certificate carries: one
+    /// per --gateway-endpoint, or one for all. Required with --gateway-endpoint.
     #[arg(long, value_name = "NAME")]
     gateway_server_name: Vec<String>,
     #[arg(long, default_value_t = DEFAULT_MIN_CONTROL_CHANNELS)]
@@ -249,9 +273,9 @@ fn build_endpoints(
                 format!("{url:?} is not a valid wss:// endpoint (needed to derive a failure domain)")
             })?,
         };
-        let server_name = zipped(server_names, i)
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_GATEWAY_SERVER_NAME.to_string());
+        let server_name = zipped(server_names, i).cloned().with_context(|| {
+            format!("{url:?} has no --gateway-server-name, the name its certificate carries")
+        })?;
         out.push(GatewayEndpoint {
             url: url.clone(),
             failure_domain,
@@ -296,6 +320,9 @@ fn main() -> anyhow::Result<ExitCode> {
     match cli.command {
         Some(Command::Run(args)) => {
             privilege::require_non_root()?;
+            if args.join_token.is_some() {
+                tracing::warn!("{JOIN_TOKEN_DEPRECATED}");
+            }
             if args.verify_self {
                 verify_self(&args)?;
             }
@@ -341,6 +368,22 @@ fn main() -> anyhow::Result<ExitCode> {
 
 const EXIT_VERIFY_REFUSED: u8 = 2;
 
+const JOIN_TOKEN_DEPRECATED: &str = "--join-token is deprecated and will be removed in 2.0: \
+     it puts the credential in the process table and shell history. Use --join-token-file.";
+
+const CT_NOT_REQUIRED: &str = "ct=not-required";
+
+/// The line scripts read. A relaxed certificate-transparency check is marked in
+/// it, so a weaker verification can never pass for the default one.
+fn verified_line(v: &supply_chain::VerifiedRelease, policy: &VerificationPolicy) -> String {
+    let mut line = format!("VERIFIED sha256:{} identity={}", v.digest_hex, v.san);
+    if !policy.require_certificate_transparency {
+        line.push(' ');
+        line.push_str(CT_NOT_REQUIRED);
+    }
+    line
+}
+
 fn load_trust(path: &std::path::Path) -> anyhow::Result<TrustRoot> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("reading pinned trusted root {}", path.display()))?;
@@ -371,6 +414,12 @@ fn verify_self(args: &RunArgs) -> anyhow::Result<()> {
 
 fn run_verify(args: VerifyArgs) -> anyhow::Result<ExitCode> {
     let policy = args.policy();
+    if !policy.require_certificate_transparency {
+        tracing::warn!(
+            "--no-require-ct: a signing certificate without certificate-transparency proof will \
+             be accepted, so a certificate the CA issued but never published passes"
+        );
+    }
     let outcome = load_trust(&args.trusted_root).and_then(|trust| {
         supply_chain::verify_files(
             &args.binary,
@@ -384,7 +433,7 @@ fn run_verify(args: VerifyArgs) -> anyhow::Result<ExitCode> {
     match outcome {
         Ok(v) => {
             tracing::info!(digest = %v.digest_hex, identity = %v.san, "release verified");
-            println!("VERIFIED sha256:{} identity={}", v.digest_hex, v.san);
+            println!("{}", verified_line(&v, &policy));
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
@@ -633,6 +682,205 @@ mod tests {
             result.is_ok(),
             "a possible-clone mismatch must exit distinctly (3), not the generic anyhow path"
         );
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("sessionlayer-agent").chain(args.iter().copied()))
+    }
+
+    const RUN: &[&str] = &["run", "--node-name", "n1", "--bootstrap-ca-file", "/ca.pem"];
+
+    fn run_args(extra: &[&str]) -> RunArgs {
+        match parse(&[RUN, extra].concat()).expect("parses").command {
+            Some(Command::Run(args)) => args,
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_gateway_endpoint_without_a_server_name_is_a_usage_error() {
+        let err = parse(&[RUN, &["--gateway-endpoint", "wss://gw-a.example.com:9444"]].concat())
+            .expect_err("there is no default Gateway name to fall back on");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--gateway-server-name"), "{err}");
+    }
+
+    #[test]
+    fn each_gateway_endpoint_takes_its_own_server_name() {
+        let gateway = run_args(&[
+            "--gateway-endpoint",
+            "wss://gw-a.example.com:9444",
+            "--gateway-endpoint",
+            "wss://gw-b.example.com:9444",
+            "--gateway-server-name",
+            "gw-a",
+            "--gateway-server-name",
+            "gw-b",
+        ])
+        .gateway_config()
+        .unwrap()
+        .expect("endpoints were given");
+        let names: Vec<_> = gateway
+            .endpoints
+            .iter()
+            .map(|e| e.server_name.as_str())
+            .collect();
+        assert_eq!(names, ["gw-a", "gw-b"]);
+    }
+
+    #[test]
+    fn one_server_name_applies_to_every_gateway_endpoint() {
+        let gateway = run_args(&[
+            "--gateway-endpoint",
+            "wss://10.0.0.1:9444",
+            "--gateway-endpoint",
+            "wss://10.0.0.2:9444",
+            "--gateway-server-name",
+            "gw-pool",
+        ])
+        .gateway_config()
+        .unwrap()
+        .expect("endpoints were given");
+        assert!(gateway.endpoints.iter().all(|e| e.server_name == "gw-pool"));
+    }
+
+    #[test]
+    fn identity_only_needs_no_gateway_server_name() {
+        assert!(run_args(&[]).gateway_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn building_endpoints_never_invents_a_server_name() {
+        let err = build_endpoints(&["wss://gw-a.example.com:9444".to_string()], &[], &[])
+            .expect_err("no name given");
+        assert!(err.to_string().contains("--gateway-server-name"), "{err}");
+    }
+
+    #[test]
+    fn the_shipped_env_example_parses_and_verifies_the_binary() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/deploy/systemd/agent.env.example"
+        ))
+        .unwrap();
+        // As systemd reads an EnvironmentFile: comments dropped, a trailing
+        // backslash continues the line, and the unit's unbraced
+        // $SESSIONLAYER_AGENT_ARGS splits the value at whitespace.
+        let joined = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\\\n", " ");
+        let value = joined
+            .lines()
+            .find_map(|l| l.strip_prefix("SESSIONLAYER_AGENT_ARGS="))
+            .expect("the example sets SESSIONLAYER_AGENT_ARGS");
+        let args: Vec<&str> = std::iter::once("run")
+            .chain(value.split_whitespace())
+            .collect();
+        let run = match parse(&args).expect("the example parses").command {
+            Some(Command::Run(args)) => args,
+            other => panic!("expected run, got {other:?}"),
+        };
+
+        assert!(run.verify_self, "the example must verify the binary");
+        assert!(run.self_blob_bundle.is_some());
+        assert!(run.self_provenance.is_some());
+        assert!(run.self_trusted_root.is_some());
+        assert!(
+            run.join_token.is_none(),
+            "no credential on the command line"
+        );
+        assert!(run.join_token_file.is_some());
+        let gateway = run
+            .gateway_config()
+            .unwrap()
+            .expect("the example has Gateways");
+        assert!(gateway.endpoints.len() >= 2);
+    }
+
+    const VERIFY: &[&str] = &[
+        "verify",
+        "--binary",
+        "agent",
+        "--blob-bundle",
+        "agent.cosign.sigstore.json",
+        "--provenance",
+        "agent.provenance.sigstore.json",
+        "--trusted-root",
+        "trusted_root.json",
+    ];
+
+    fn verify_args(extra: &[&str]) -> VerifyArgs {
+        match parse(&[VERIFY, extra].concat()).expect("parses").command {
+            Some(Command::Verify(args)) => args,
+            other => panic!("expected verify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_pinned_identity_requires_certificate_transparency() {
+        assert!(verify_args(&[]).policy().require_certificate_transparency);
+    }
+
+    #[test]
+    fn an_expect_override_keeps_certificate_transparency() {
+        for flag in [
+            "--expect-source-repo",
+            "--expect-workflow-ref-prefix",
+            "--expect-oidc-issuer",
+        ] {
+            let policy = verify_args(&[flag, "https://example.com/x"]).policy();
+            assert!(
+                policy.require_certificate_transparency,
+                "{flag} on its own must not relax certificate transparency"
+            );
+        }
+    }
+
+    #[test]
+    fn no_require_ct_relaxes_certificate_transparency_for_an_expect_identity() {
+        let policy = verify_args(&[
+            "--expect-oidc-issuer",
+            "https://sigstore.internal",
+            "--no-require-ct",
+        ])
+        .policy();
+        assert!(!policy.require_certificate_transparency);
+        assert_eq!(policy.oidc_issuer, "https://sigstore.internal");
+    }
+
+    #[test]
+    fn no_require_ct_without_an_expect_identity_is_a_usage_error() {
+        let err = parse(&[VERIFY, &["--no-require-ct"]].concat())
+            .expect_err("the pinned identity always requires certificate transparency");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn the_verified_line_marks_a_relaxed_ct_check_and_only_that() {
+        let release = supply_chain::VerifiedRelease {
+            digest_hex: "ab".repeat(32),
+            san: "https://github.com/SessionLayer/Agent/.github/workflows/release.yml@refs/tags/v1.0.0"
+                .to_string(),
+            source_repo: "https://github.com/SessionLayer/Agent".to_string(),
+            version: Some("1.0.0".to_string()),
+        };
+        let strict = VerificationPolicy::sessionlayer_agent();
+        let line = verified_line(&release, &strict);
+        assert_eq!(
+            line,
+            format!(
+                "VERIFIED sha256:{} identity={}",
+                release.digest_hex, release.san
+            )
+        );
+
+        let mut relaxed = strict.clone();
+        relaxed.require_certificate_transparency = false;
+        let line = verified_line(&release, &relaxed);
+        assert!(line.ends_with(" ct=not-required"), "{line}");
     }
 
     #[test]

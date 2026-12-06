@@ -11,6 +11,20 @@ terminal identity outcome from becoming restart noise. See
 hardening model, the read-only rootfs posture, and the exit-code contract these
 assets implement.
 
+## systemd
+
+`systemd/sessionlayer-agent.service` runs `sessionlayer-agent run` with the
+flags in `SESSIONLAYER_AGENT_ARGS` from `/etc/sessionlayer/agent.env`.
+`systemd/agent.env.example` is a complete one to copy from. It passes
+`--verify-self`, so the binary checks its own release signature and provenance
+against the pinned trusted root before it does anything else, and it takes the
+join credential from a file delivered as a systemd credential, never inline.
+
+The container assets do not pass `--verify-self`. The binary in the image is
+compiled by the image build, not the signed release binary, so the release's
+blob signature does not cover its bytes; the image's own signature and
+provenance do. Verify the digest, then deploy the digest.
+
 ## Container image
 
 `Dockerfile` compiles the release binary with a digest-pinned Rust toolchain and
