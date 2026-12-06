@@ -5,19 +5,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::Message as _;
 use sessionlayer_agent::config::{parse_splice_addr, GatewayConfig, GatewayEndpoint};
+use sessionlayer_agent::gateway::wire::{self, MsgType};
 use sessionlayer_agent::gateway::GatewayClient;
+use sessionlayer_agent::gateway::PROTOCOL_ERROR_MESSAGE;
 use sessionlayer_agent::identity::{
     self, IdentityStore, RenewAhead, RenewAheadConfig, RenewHandle, RenewOutcome,
 };
 use sessionlayer_agent::join::TokenJoin;
-use sessionlayer_agent::proto::wire::DialBackErrorCode;
+use sessionlayer_agent::proto::wire::{
+    DialBackAccept, DialBackErrorCode, Ping, WireError, WireErrorCode,
+};
 use sessionlayer_agent::supervisor;
-use support::gateway::{GwOptions, TestGateway, GATEWAY_SERVER_NAME};
+use support::gateway::{GwEvent, GwOptions, TestGateway, GATEWAY_SERVER_NAME};
 use support::MockCp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
 
 const CT: Duration = Duration::from_secs(5);
 const RT: Duration = Duration::from_secs(10);
@@ -676,4 +682,197 @@ async fn an_unauthenticated_connection_cannot_reach_the_dial_back_role() {
         0,
         "a non-mTLS peer must never reach the dial-back role"
     );
+}
+
+const SMALL_FRAMES: u32 = 4096;
+
+fn stream_data(len: usize) -> Message {
+    Message::Binary(wire::encode(1, MsgType::StreamData, &vec![0x5A; len]).into())
+}
+
+fn assert_protocol_error(version: u8, error: &WireError) {
+    assert_eq!(version, 1, "ERROR carries the negotiated VER");
+    assert_eq!(error.code, WireErrorCode::Protocol as i32);
+    assert_eq!(
+        error.message, PROTOCOL_ERROR_MESSAGE,
+        "the message is fixed text, never bytes the Gateway sent"
+    );
+}
+
+/// The last thing a peer sees of a connection the Agent ended on a protocol
+/// error: `ERROR`, then the close.
+fn assert_ends_with_protocol_error(got: &[Message]) {
+    let [.., Message::Binary(frame), Message::Close(_)] = got else {
+        panic!("expected the connection to end with ERROR and a close, got {got:?}");
+    };
+    assert_eq!(frame[1], MsgType::Error as u8, "{got:?}");
+    let error = WireError::decode(&frame[6..]).expect("WireError");
+    assert_protocol_error(frame[0], &error);
+}
+
+#[tokio::test]
+async fn protocol_errors_on_the_control_channel_are_answered_with_error() {
+    let cases: [(&str, Message); 4] = [
+        (
+            "a frame above the negotiated bound",
+            Message::Binary(
+                wire::encode_msg(1, MsgType::Ping, &Ping { nonce: 1 })
+                    .into_iter()
+                    .chain(std::iter::repeat_n(0, SMALL_FRAMES as usize + 1))
+                    .collect::<Vec<u8>>()
+                    .into(),
+            ),
+        ),
+        ("a text message", Message::Text("ECHO-ME-BACK".into())),
+        (
+            "a reserved type",
+            Message::Binary(vec![1, 0x7F, 0, 0, 0, 0].into()),
+        ),
+        ("a type that is not legal on this role", stream_data(16)),
+    ];
+
+    for (what, message) in cases {
+        let cp = MockCp::start().await;
+        let mut gw = TestGateway::start_with(
+            &cp,
+            GwOptions {
+                max_frame_bytes: SMALL_FRAMES,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+        let (addr, _) = spawn_echo_listener();
+        let (_stop, _task) = spawn_client(gateway_config(&gw, addr), &renew);
+        gw.await_registration().await;
+
+        gw.send_control_raw(message).await;
+
+        let (version, error) = gw.await_agent_error().await;
+        assert_protocol_error(version, &error);
+        gw.await_registration().await;
+        assert!(gw.registrations() >= 2, "{what}: the Agent reconnects");
+    }
+}
+
+#[tokio::test]
+async fn a_hello_ack_that_does_not_select_the_resolved_version_is_answered_with_error() {
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start_with(
+        &cp,
+        GwOptions {
+            bogus_selected: Some((1, 1)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+    let (addr, _) = spawn_echo_listener();
+    let (_stop, _task) = spawn_client(gateway_config(&gw, addr), &renew);
+
+    let (version, error) = gw.await_agent_error().await;
+    assert_protocol_error(version, &error);
+    assert_eq!(gw.dialback_attempts(), 0);
+}
+
+async fn live_splice(
+    cp: &MockCp,
+    gw: &mut TestGateway,
+    dir: &std::path::Path,
+) -> (
+    support::gateway::DialBackConn,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let renew = enrolled_agent(cp, dir, NODE).await;
+    let (splice_addr, _) = spawn_echo_listener();
+    let (stop, task) = spawn_client(gateway_config(gw, splice_addr), &renew);
+    gw.await_registration().await;
+    gw.send_dial_back(gw.dial_back_request(NODE, "token")).await;
+    let splice = gw.await_splice().await;
+    assert!(gw.await_result().await.accepted);
+    (splice, stop, task)
+}
+
+#[tokio::test]
+async fn protocol_errors_on_a_dial_back_connection_are_answered_with_error() {
+    let cases: [(&str, Message); 4] = [
+        (
+            "STREAM_DATA above the negotiated bound",
+            stream_data(SMALL_FRAMES as usize + 1),
+        ),
+        ("a text message", Message::Text("ECHO-ME-BACK".into())),
+        (
+            "a type that is not legal on this role",
+            Message::Binary(wire::encode_msg(1, MsgType::Ping, &Ping { nonce: 1 }).into()),
+        ),
+        (
+            "a frame that is not legal in this state",
+            Message::Binary(
+                wire::encode_msg(1, MsgType::DialBackAccept, &DialBackAccept {}).into(),
+            ),
+        ),
+    ];
+
+    for (what, message) in cases {
+        let cp = MockCp::start().await;
+        let mut gw = TestGateway::start_with(
+            &cp,
+            GwOptions {
+                max_frame_bytes: SMALL_FRAMES,
+                ..Default::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut splice, _stop, _task) = live_splice(&cp, &mut gw, dir.path()).await;
+
+        // A frame at the bound still crosses the splice.
+        splice.send_raw(stream_data(SMALL_FRAMES as usize)).await;
+        assert_eq!(
+            splice.read_exactly(SMALL_FRAMES as usize).await.len(),
+            SMALL_FRAMES as usize,
+            "{what}"
+        );
+
+        splice.send_raw(message).await;
+        assert_ends_with_protocol_error(&splice.read_to_end().await);
+    }
+}
+
+#[tokio::test]
+async fn an_error_from_the_gateway_is_never_answered() {
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start(&cp).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut splice, _stop, _task) = live_splice(&cp, &mut gw, dir.path()).await;
+
+    splice
+        .send_raw(Message::Binary(
+            wire::out::error(1, WireErrorCode::Protocol, "from the gateway").into(),
+        ))
+        .await;
+
+    let got = splice.read_to_end().await;
+    assert!(
+        got.iter().all(|m| matches!(m, Message::Close(_))),
+        "the Agent closes without a frame: {got:?}"
+    );
+
+    let registrations = gw.registrations();
+    gw.send_control_raw(Message::Binary(
+        wire::out::error(1, WireErrorCode::Protocol, "from the gateway").into(),
+    ))
+    .await;
+    loop {
+        match gw.next_event().await {
+            GwEvent::ControlClosed => break,
+            GwEvent::AgentError { .. } => panic!("the Agent answered an ERROR with an ERROR"),
+            _ => continue,
+        }
+    }
+    gw.await_registration().await;
+    assert!(gw.registrations() > registrations);
 }

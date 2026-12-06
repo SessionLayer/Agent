@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 
+use crate::gateway::guard::FrameGuard;
 use crate::gateway::wire::{FRAME_HEADER_LEN, MAX_FRAME_BYTES_CEILING};
 use crate::gateway::GatewayError;
 use crate::identity::Credential;
@@ -17,7 +18,7 @@ use crate::mtls::Tls13OnlyPinnedVerifier;
 pub const CONTROL_PATH: &str = "/agent/v1/control";
 pub const DIALBACK_PATH: &str = "/agent/v1/dialback";
 
-pub type GatewayWs = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+pub type GatewayWs = WebSocketStream<FrameGuard<tokio_rustls::client::TlsStream<TcpStream>>>;
 
 pub(crate) fn host_of(endpoint: &str) -> Option<String> {
     let uri: Uri = endpoint.parse().ok()?;
@@ -109,7 +110,9 @@ fn tls_config(cred: &Credential) -> Result<rustls::ClientConfig, GatewayError> {
         .map_err(|e| GatewayError::ClientIdentity(format!("client auth material rejected: {e}")))
 }
 
-fn ws_config() -> WebSocketConfig {
+/// The library's limits cannot change after connect, so they stay at the
+/// ceiling; [`FrameGuard`] enforces the bound in force underneath them.
+pub(crate) fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(FRAME_HEADER_LEN + MAX_FRAME_BYTES_CEILING as usize))
         .max_frame_size(Some(FRAME_HEADER_LEN + MAX_FRAME_BYTES_CEILING as usize))
@@ -162,12 +165,13 @@ pub async fn connect(
                 reason: e.to_string(),
             })?;
 
-        let (ws, _response) = client_async_with_config(request, tls, Some(ws_config()))
-            .await
-            .map_err(|e| GatewayError::WebSocket {
-                endpoint: authority.clone(),
-                reason: e.to_string(),
-            })?;
+        let (ws, _response) =
+            client_async_with_config(request, FrameGuard::new(tls), Some(ws_config()))
+                .await
+                .map_err(|e| GatewayError::WebSocket {
+                    endpoint: authority.clone(),
+                    reason: e.to_string(),
+                })?;
         Ok::<_, GatewayError>(ws)
     };
 

@@ -6,9 +6,10 @@
 
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
@@ -16,7 +17,7 @@ use crate::config::GatewayConfig;
 use crate::gateway::client::preface;
 use crate::gateway::transport::{self, GatewayWs, DIALBACK_PATH};
 use crate::gateway::wire::{self, Inbound, Role};
-use crate::gateway::{GatewayError, Negotiated};
+use crate::gateway::{close_with_protocol_error, GatewayError, Negotiated};
 use crate::identity::Credential;
 use crate::proto::wire::{
     DialBackAuth, DialBackErrorCode, DialBackRequest, StreamClose, StreamCloseReason,
@@ -114,7 +115,12 @@ pub async fn dial_back(
         )
     })?;
 
-    await_accept(&mut ws, negotiated, config.connect_timeout).await?;
+    if let Err(failure) = await_accept(&mut ws, negotiated, config.connect_timeout).await {
+        if failure.1.is_protocol_error() {
+            close_with_protocol_error(&mut ws, negotiated.version).await;
+        }
+        return Err(failure);
+    }
 
     let tcp = match tokio::time::timeout(
         config.connect_timeout,
@@ -197,10 +203,7 @@ async fn await_accept(
         Some(Err(e)) => {
             return Err((
                 DialBackErrorCode::TransportFailed,
-                GatewayError::Io {
-                    what: "dial-back connection",
-                    reason: e.to_string(),
-                },
+                GatewayError::from_read("dial-back connection", e),
             ))
         }
     };
@@ -225,10 +228,10 @@ async fn await_accept(
         }
         Ok(other) => Err((
             DialBackErrorCode::TransportFailed,
-            GatewayError::Preface(format!(
-                "expected DIAL_BACK_ACCEPT, got {:?}",
-                other.msg_type()
-            )),
+            GatewayError::Unexpected {
+                expected: "DIAL_BACK_ACCEPT",
+                got: other.msg_type(),
+            },
         )),
         Err(e) => Err((
             DialBackErrorCode::TransportFailed,
@@ -261,38 +264,78 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
     let frame_cap = CHUNK.min(negotiated.max_frame_bytes as usize);
     let version = negotiated.version;
 
+    // A protocol error is seen by the reading direction, but the `ERROR` that
+    // answers it has to go out through the writing one. The reader raises this,
+    // and both tasks hand their half back so the connection is closed in one
+    // piece: with `ERROR` for a protocol error, with nothing at all when it was
+    // the Gateway that sent `ERROR`.
+    let (fatal_tx, fatal_rx) = oneshot::channel::<()>();
+    let mut fatal_rx = fatal_rx.fuse();
+
     let to_node = tokio::spawn(async move {
-        while let Some(msg) = stream.next().await {
-            let bytes = match msg {
-                Ok(Message::Binary(b)) => b,
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(_) => continue,
+        let fault = loop {
+            let bytes = match stream.next().await {
+                Some(Ok(Message::Binary(b))) => b,
+                Some(Ok(Message::Text(_))) => {
+                    break GatewayError::Protocol(wire::CodecError::TextMessage)
+                }
+                Some(Ok(Message::Close(_))) | None => {
+                    let _ = node_wr.shutdown().await;
+                    return (StreamCloseReason::Eof, None);
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => match GatewayError::from_read("dial-back connection", e) {
+                    refused @ GatewayError::FrameBound(_) => break refused,
+                    _ => {
+                        let _ = node_wr.shutdown().await;
+                        return (StreamCloseReason::Eof, None);
+                    }
+                },
             };
             match wire::decode(&bytes, version, negotiated.max_frame_bytes, Role::DialBack) {
                 Ok(Inbound::StreamData(data)) => {
                     if node_wr.write_all(&data).await.is_err() {
-                        return StreamCloseReason::IoError;
+                        return (StreamCloseReason::IoError, None);
                     }
                 }
                 Ok(Inbound::StreamClose(_)) => {
                     let _ = node_wr.shutdown().await;
-                    return StreamCloseReason::Eof;
+                    return (StreamCloseReason::Eof, None);
                 }
-                Ok(_) => return StreamCloseReason::IoError,
-                Err(e) => {
-                    tracing::warn!(error = %e, "protocol error on the dial-back connection");
-                    return StreamCloseReason::IoError;
+                Ok(Inbound::Error(err)) => {
+                    tracing::warn!(
+                        code = err.code,
+                        message = %err.message.escape_debug(),
+                        "Gateway reported a protocol error on the dial-back connection; closing"
+                    );
+                    let _ = fatal_tx.send(());
+                    return (StreamCloseReason::IoError, Some((stream, false)));
                 }
+                Ok(other) => {
+                    break GatewayError::Unexpected {
+                        expected: "STREAM_DATA or STREAM_CLOSE",
+                        got: other.msg_type(),
+                    }
+                }
+                Err(e) => break GatewayError::Protocol(e),
             }
-        }
-        let _ = node_wr.shutdown().await;
-        StreamCloseReason::Eof
+        };
+        tracing::warn!(error = %fault, "protocol error on the dial-back connection");
+        let _ = fatal_tx.send(());
+        (StreamCloseReason::IoError, Some((stream, true)))
     });
 
     let to_gateway = tokio::spawn(async move {
         let mut buf = vec![0u8; frame_cap];
         let reason = loop {
-            match node_rd.read(&mut buf).await {
+            let read = tokio::select! {
+                biased;
+                Ok(()) = &mut fatal_rx => {
+                    return (StreamCloseReason::IoError, Some(sink));
+                }
+                read = node_rd.read(&mut buf) => read,
+            };
+            match read {
                 Ok(0) => break StreamCloseReason::Eof,
                 Ok(n) => {
                     let frame = wire::encode(version, wire::MsgType::StreamData, &buf[..n]);
@@ -313,7 +356,7 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
         );
         let _ = sink.send(Message::Binary(close.into())).await;
         let _ = sink.close().await;
-        reason
+        (reason, None)
     });
 
     // Clean half-close: when one direction reaches EOF its task has ALREADY shut
@@ -324,18 +367,35 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
     // its concurrency permit) open. The grace only starts once the first direction
     // has ended, so it never truncates a live session.
     let (mut to_node, mut to_gateway) = (to_node, to_gateway);
-    tokio::select! {
+    let (reason, fatal, sink) = tokio::select! {
         r = &mut to_node => {
-            let _ = tokio::time::timeout(HALF_CLOSE_DRAIN, &mut to_gateway).await;
+            let (reason, fatal) = r.unwrap_or((StreamCloseReason::IoError, None));
+            let other = tokio::time::timeout(HALF_CLOSE_DRAIN, &mut to_gateway).await;
             to_gateway.abort();
-            r.unwrap_or(StreamCloseReason::IoError)
+            let sink = other.ok().and_then(Result::ok).and_then(|(_, sink)| sink);
+            (reason, fatal, sink)
         }
         r = &mut to_gateway => {
-            let _ = tokio::time::timeout(HALF_CLOSE_DRAIN, &mut to_node).await;
+            let (reason, sink) = r.unwrap_or((StreamCloseReason::IoError, None));
+            let other = tokio::time::timeout(HALF_CLOSE_DRAIN, &mut to_node).await;
             to_node.abort();
-            r.unwrap_or(StreamCloseReason::IoError)
+            let fatal = other.ok().and_then(Result::ok).and_then(|(_, fatal)| fatal);
+            (reason, fatal, sink)
+        }
+    };
+
+    // Either task may be seen to finish first, so the halves are collected from
+    // both before the connection is closed.
+    if let (Some((stream, answer)), Some(sink)) = (fatal, sink) {
+        if let Ok(mut ws) = sink.reunite(stream) {
+            if answer {
+                close_with_protocol_error(&mut ws, version).await;
+            } else {
+                let _ = ws.close(None).await;
+            }
         }
     }
+    reason
 }
 
 #[cfg(test)]

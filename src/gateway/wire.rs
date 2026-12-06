@@ -230,7 +230,9 @@ pub fn decode(
 
 pub mod out {
     use super::{encode_msg, MsgType};
-    use crate::proto::wire::{AgentHello, DialBackAuth, DialBackResult, Pong, StreamClose};
+    use crate::proto::wire::{
+        AgentHello, DialBackAuth, DialBackResult, Pong, StreamClose, WireError, WireErrorCode,
+    };
     use crate::proto::ComponentInfo;
 
     pub fn hello(version: u8, component: ComponentInfo) -> Vec<u8> {
@@ -265,6 +267,18 @@ pub mod out {
 
     pub fn stream_close(version: u8, msg: &StreamClose) -> Vec<u8> {
         encode_msg(version, MsgType::StreamClose, msg)
+    }
+
+    /// `message` is fixed text chosen here, never bytes the peer sent.
+    pub fn error(version: u8, code: WireErrorCode, message: &'static str) -> Vec<u8> {
+        encode_msg(
+            version,
+            MsgType::Error,
+            &WireError {
+                code: code as i32,
+                message: message.to_string(),
+            },
+        )
     }
 }
 
@@ -419,6 +433,22 @@ mod tests {
             decode(&frame, V, MAX, Role::Control).unwrap_err(),
             CodecError::Decode { .. }
         ));
+    }
+
+    #[test]
+    fn error_frame_carries_the_code_and_the_fixed_message() {
+        use crate::proto::wire::WireErrorCode;
+
+        let frame = out::error(V, WireErrorCode::Protocol, "protocol error");
+        assert_eq!(frame[0], V);
+        assert_eq!(frame[1], 0x7E);
+        match decode(&frame, V, MAX, Role::Control).unwrap() {
+            Inbound::Error(e) => {
+                assert_eq!(e.code, WireErrorCode::Protocol as i32);
+                assert_eq!(e.message, "protocol error");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
     }
 
     #[test]
