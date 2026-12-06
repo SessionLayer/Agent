@@ -777,15 +777,19 @@ async fn a_hello_ack_that_does_not_select_the_resolved_version_is_answered_with_
     assert_eq!(gw.dialback_attempts(), 0);
 }
 
+/// What keeps a spliced Agent running. The control channel reconnects as soon
+/// as the renew loop's credential feed goes away, so `RenewAhead` is held too.
+struct Running {
+    _renew: RenewAhead,
+    _stop: watch::Sender<bool>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
 async fn live_splice(
     cp: &MockCp,
     gw: &mut TestGateway,
     dir: &std::path::Path,
-) -> (
-    support::gateway::DialBackConn,
-    watch::Sender<bool>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (support::gateway::DialBackConn, Running) {
     let renew = enrolled_agent(cp, dir, NODE).await;
     let (splice_addr, _) = spawn_echo_listener();
     let (stop, task) = spawn_client(gateway_config(gw, splice_addr), &renew);
@@ -793,7 +797,12 @@ async fn live_splice(
     gw.send_dial_back(gw.dial_back_request(NODE, "token")).await;
     let splice = gw.await_splice().await;
     assert!(gw.await_result().await.accepted);
-    (splice, stop, task)
+    let running = Running {
+        _renew: renew,
+        _stop: stop,
+        _task: task,
+    };
+    (splice, running)
 }
 
 #[tokio::test]
@@ -827,7 +836,7 @@ async fn protocol_errors_on_a_dial_back_connection_are_answered_with_error() {
         )
         .await;
         let dir = tempfile::tempdir().unwrap();
-        let (mut splice, _stop, _task) = live_splice(&cp, &mut gw, dir.path()).await;
+        let (mut splice, _running) = live_splice(&cp, &mut gw, dir.path()).await;
 
         // A frame at the bound still crosses the splice.
         splice.send_raw(stream_data(SMALL_FRAMES as usize)).await;
@@ -847,7 +856,7 @@ async fn an_error_from_the_gateway_is_never_answered() {
     let cp = MockCp::start().await;
     let mut gw = TestGateway::start(&cp).await;
     let dir = tempfile::tempdir().unwrap();
-    let (mut splice, _stop, _task) = live_splice(&cp, &mut gw, dir.path()).await;
+    let (mut splice, _running) = live_splice(&cp, &mut gw, dir.path()).await;
 
     splice
         .send_raw(Message::Binary(
@@ -875,4 +884,74 @@ async fn an_error_from_the_gateway_is_never_answered() {
     }
     gw.await_registration().await;
     assert!(gw.registrations() > registrations);
+}
+
+/// A WebSocket Ping is transport liveness, legal whenever the Agent is waiting
+/// for a frame: in the preface of both roles, while it waits for
+/// DIAL_BACK_ACCEPT, on the control channel and on a live splice. The Agent
+/// answers with a Pong and carries on; none of it is a protocol error.
+#[tokio::test]
+async fn a_websocket_ping_is_answered_in_every_wait_state_and_never_an_error() {
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start_with(
+        &cp,
+        GwOptions {
+            ws_ping_in_handshake: true,
+            // Long enough that the control channel cannot go quiet for two
+            // heartbeats and reconnect during the test.
+            heartbeat_secs: 30,
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Pinged before HELLO_ACK on the control channel, before HELLO_ACK on the
+    // dial-back connection and before DIAL_BACK_ACCEPT: the dial-back still
+    // completes and splices.
+    let (mut splice, _running) = tokio::time::timeout(
+        Duration::from_secs(15),
+        live_splice(&cp, &mut gw, dir.path()),
+    )
+    .await
+    .expect("the dial-back completes although every handshake wait was pinged");
+
+    gw.send_control_raw(Message::Ping(b"control".to_vec().into()))
+        .await;
+    gw.send_control_raw(Message::Pong(b"unsolicited".to_vec().into()))
+        .await;
+    splice
+        .send_raw(Message::Ping(b"splice".to_vec().into()))
+        .await;
+    splice
+        .send_raw(Message::Pong(b"unsolicited".to_vec().into()))
+        .await;
+
+    let payload = b"still a live pipe";
+    splice.write(payload).await;
+    let echoed = tokio::time::timeout(Duration::from_secs(10), splice.read_exactly(payload.len()))
+        .await
+        .expect("the splice still carries bytes");
+    assert_eq!(echoed, payload);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while gw.ws_pongs() < 5 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "every Ping is answered with a Pong; saw {} of 5",
+            gw.ws_pongs()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The control channel is still the one it registered on, and takes another
+    // dial-back.
+    gw.send_dial_back(gw.dial_back_request(NODE, "token")).await;
+    let mut second = tokio::time::timeout(Duration::from_secs(15), gw.await_splice())
+        .await
+        .expect("a second dial-back over the same control channel");
+    second.write(payload).await;
+    assert_eq!(second.read_exactly(payload.len()).await, payload);
+    assert_eq!(gw.registrations(), 1, "the control channel never dropped");
+    assert_eq!(gw.dialback_attempts(), 2);
 }

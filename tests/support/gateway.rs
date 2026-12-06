@@ -62,6 +62,9 @@ pub struct GwOptions {
     pub bogus_selected: Option<(u32, u32)>,
     pub ping: bool,
     pub expect_token: Option<String>,
+    /// Send a WebSocket Ping in each handshake wait state: before `HELLO_ACK`
+    /// on both roles, and before `DIAL_BACK_ACCEPT`.
+    pub ws_ping_in_handshake: bool,
     pub server_name: Option<String>,
 }
 
@@ -74,6 +77,7 @@ impl Default for GwOptions {
             bogus_selected: None,
             ping: false,
             expect_token: None,
+            ws_ping_in_handshake: false,
             server_name: None,
         }
     }
@@ -102,6 +106,7 @@ enum Cmd {
 pub struct DialBackConn {
     ws: ServerWs,
     version: u8,
+    ws_pongs: Arc<AtomicUsize>,
     pub token: String,
     pub request_id: String,
 }
@@ -134,6 +139,9 @@ impl DialBackConn {
                         t if t == MsgType::StreamClose as u8 => return None,
                         other => panic!("unexpected type {other:#04x} on a live splice"),
                     }
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    self.ws_pongs.fetch_add(1, Ordering::SeqCst);
                 }
                 Some(Ok(_)) => continue,
                 Some(Err(_)) | None => return None,
@@ -237,6 +245,7 @@ pub struct TestGateway {
     registrations: Arc<AtomicUsize>,
     dialback_attempts: Arc<AtomicUsize>,
     pongs: Arc<AtomicUsize>,
+    ws_pongs: Arc<AtomicUsize>,
     /// Events read from the channel while waiting for a *different* kind. The
     /// control-channel `DIAL_BACK_RESULT` and the dial-back `Spliced` arrive on
     /// separate connections and can interleave either way; buffering keeps an
@@ -306,14 +315,16 @@ impl TestGateway {
         let registrations = Arc::new(AtomicUsize::new(0));
         let dialback_attempts = Arc::new(AtomicUsize::new(0));
         let pongs = Arc::new(AtomicUsize::new(0));
+        let ws_pongs = Arc::new(AtomicUsize::new(0));
 
         let task = {
-            let (opts, control, registrations, dialback_attempts, pongs) = (
+            let (opts, control, registrations, dialback_attempts, pongs, ws_pongs) = (
                 opts.clone(),
                 control.clone(),
                 registrations.clone(),
                 dialback_attempts.clone(),
                 pongs.clone(),
+                ws_pongs.clone(),
             );
             tokio::spawn(async move {
                 loop {
@@ -328,6 +339,7 @@ impl TestGateway {
                         registrations,
                         dialback_attempts,
                         pongs,
+                        ws_pongs,
                     ) = (
                         acceptor.clone(),
                         opts.clone(),
@@ -336,6 +348,7 @@ impl TestGateway {
                         registrations.clone(),
                         dialback_attempts.clone(),
                         pongs.clone(),
+                        ws_pongs.clone(),
                     );
                     tokio::spawn(async move {
                         let Ok(tls) = acceptor.accept(tcp).await else {
@@ -367,12 +380,20 @@ impl TestGateway {
 
                         match path.as_str() {
                             CONTROL_PATH => {
-                                serve_control(ws, opts, events_tx, control, registrations, pongs)
-                                    .await
+                                serve_control(
+                                    ws,
+                                    opts,
+                                    events_tx,
+                                    control,
+                                    registrations,
+                                    pongs,
+                                    ws_pongs,
+                                )
+                                .await
                             }
                             DIALBACK_PATH => {
                                 dialback_attempts.fetch_add(1, Ordering::SeqCst);
-                                serve_dialback(ws, opts, events_tx).await
+                                serve_dialback(ws, opts, events_tx, ws_pongs).await
                             }
                             other => panic!("Agent dialled an unknown path: {other}"),
                         }
@@ -390,6 +411,7 @@ impl TestGateway {
             registrations,
             dialback_attempts,
             pongs,
+            ws_pongs,
             buffered: std::collections::VecDeque::new(),
             task,
         }
@@ -445,6 +467,11 @@ impl TestGateway {
 
     pub fn pongs(&self) -> usize {
         self.pongs.load(Ordering::SeqCst)
+    }
+
+    /// WebSocket Pongs received from the Agent, over every connection.
+    pub fn ws_pongs(&self) -> usize {
+        self.ws_pongs.load(Ordering::SeqCst)
     }
 
     pub async fn await_result(&mut self) -> DialBackResult {
@@ -547,6 +574,19 @@ fn component() -> ComponentInfo {
     }
 }
 
+/// The next binary message, counting the WebSocket Pongs that come before it.
+async fn next_binary(ws: &mut ServerWs, ws_pongs: &AtomicUsize) -> Option<Vec<u8>> {
+    loop {
+        match ws.next().await? {
+            Ok(Message::Binary(bytes)) => return Some(bytes.into()),
+            Ok(Message::Pong(_)) => {
+                ws_pongs.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => return None,
+        }
+    }
+}
+
 async fn preface(ws: &mut ServerWs, opts: &GwOptions) -> Option<AgentHello> {
     let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
         .await
@@ -575,6 +615,12 @@ async fn preface(ws: &mut ServerWs, opts: &GwOptions) -> Option<AgentHello> {
         return None;
     }
 
+    if opts.ws_ping_in_handshake {
+        ws.send(Message::Ping(b"before HELLO_ACK".to_vec().into()))
+            .await
+            .ok()?;
+    }
+
     let selected = opts
         .bogus_selected
         .map(|(major, minor)| ProtocolVersion { major, minor })
@@ -600,6 +646,7 @@ async fn serve_control(
     control: Arc<Mutex<Option<mpsc::Sender<Cmd>>>>,
     registrations: Arc<AtomicUsize>,
     pongs: Arc<AtomicUsize>,
+    ws_pongs: Arc<AtomicUsize>,
 ) {
     let Some(hello) = preface(&mut ws, &opts).await else {
         return;
@@ -641,6 +688,10 @@ async fn serve_control(
             msg = ws.next() => {
                 let Some(Ok(Message::Binary(bytes))) = msg else {
                     match msg {
+                        Some(Ok(Message::Pong(_))) => {
+                            ws_pongs.fetch_add(1, Ordering::SeqCst);
+                            continue;
+                        }
                         Some(Ok(_)) => continue,
                         _ => break,
                     }
@@ -677,13 +728,18 @@ async fn serve_control(
     let _ = events.send(GwEvent::ControlClosed);
 }
 
-async fn serve_dialback(mut ws: ServerWs, opts: GwOptions, events: mpsc::UnboundedSender<GwEvent>) {
+async fn serve_dialback(
+    mut ws: ServerWs,
+    opts: GwOptions,
+    events: mpsc::UnboundedSender<GwEvent>,
+    ws_pongs: Arc<AtomicUsize>,
+) {
     if preface(&mut ws, &opts).await.is_none() {
         let _ = events.send(GwEvent::DialBackFailed("preface failed".into()));
         return;
     }
 
-    let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+    let Some(bytes) = next_binary(&mut ws, &ws_pongs).await else {
         let _ = events.send(GwEvent::DialBackFailed("no DIAL_BACK_AUTH".into()));
         return;
     };
@@ -715,13 +771,23 @@ async fn serve_dialback(mut ws: ServerWs, opts: GwOptions, events: mpsc::Unbound
         }
     }
 
+    if opts.ws_ping_in_handshake
+        && ws
+            .send(Message::Ping(b"before DIAL_BACK_ACCEPT".to_vec().into()))
+            .await
+            .is_err()
+    {
+        let _ = events.send(GwEvent::DialBackFailed("ping failed".into()));
+        return;
+    }
+
     let accept = encode_msg(1, MsgType::DialBackAccept, &DialBackAccept {});
     if ws.send(Message::Binary(accept.into())).await.is_err() {
         let _ = events.send(GwEvent::DialBackFailed("accept failed".into()));
         return;
     }
 
-    let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+    let Some(bytes) = next_binary(&mut ws, &ws_pongs).await else {
         let _ = events.send(GwEvent::DialBackFailed("no STREAM_OPEN".into()));
         return;
     };
@@ -746,6 +812,7 @@ async fn serve_dialback(mut ws: ServerWs, opts: GwOptions, events: mpsc::Unbound
     let _ = events.send(GwEvent::Spliced(Box::new(DialBackConn {
         ws,
         version: 1,
+        ws_pongs,
         token: auth.token,
         request_id: auth.request_id,
     })));

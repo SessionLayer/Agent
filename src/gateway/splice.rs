@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use crate::config::GatewayConfig;
-use crate::gateway::client::preface;
+use crate::gateway::client::{next_frame, preface};
 use crate::gateway::transport::{self, GatewayWs, DIALBACK_PATH};
 use crate::gateway::wire::{self, Inbound, Role};
 use crate::gateway::{close_with_protocol_error, GatewayError, Negotiated};
@@ -180,30 +180,17 @@ async fn await_accept(
     negotiated: Negotiated,
     timeout: Duration,
 ) -> Result<(), Failure> {
-    let msg = tokio::time::timeout(timeout, ws.next())
-        .await
-        .map_err(|_| {
-            (
-                DialBackErrorCode::TransportFailed,
-                GatewayError::Preface(format!("no DIAL_BACK_ACCEPT within {timeout:?}")),
-            )
-        })?;
-
-    let bytes = match msg {
-        Some(Ok(Message::Binary(b))) => b.to_vec(),
-        Some(Ok(Message::Close(_))) | None => {
+    let bytes = match tokio::time::timeout(timeout, next_frame(ws, "dial-back connection")).await {
+        Ok(Ok(bytes)) => bytes,
+        // The Gateway refuses a token by closing.
+        Ok(Err(GatewayError::Closed)) => {
             return Err((DialBackErrorCode::TokenRejected, GatewayError::Closed));
         }
-        Some(Ok(_)) => {
+        Ok(Err(e)) => return Err((DialBackErrorCode::TransportFailed, e)),
+        Err(_) => {
             return Err((
                 DialBackErrorCode::TransportFailed,
-                GatewayError::Protocol(wire::CodecError::TextMessage),
-            ))
-        }
-        Some(Err(e)) => {
-            return Err((
-                DialBackErrorCode::TransportFailed,
-                GatewayError::from_read("dial-back connection", e),
+                GatewayError::Preface(format!("no DIAL_BACK_ACCEPT within {timeout:?}")),
             ))
         }
     };
