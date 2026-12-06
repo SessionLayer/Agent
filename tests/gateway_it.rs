@@ -875,13 +875,19 @@ async fn an_error_from_the_gateway_is_never_answered() {
         wire::out::error(1, WireErrorCode::Protocol, "from the gateway").into(),
     ))
     .await;
-    loop {
-        match gw.next_event().await {
-            GwEvent::ControlClosed => break,
-            GwEvent::AgentError { .. } => panic!("the Agent answered an ERROR with an ERROR"),
-            _ => continue,
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match gw.next_event().await {
+                GwEvent::ControlClosed => break,
+                GwEvent::AgentError { .. } => {
+                    panic!("the Agent answered an ERROR with an ERROR")
+                }
+                _ => continue,
+            }
         }
-    }
+    })
+    .await
+    .expect("the Agent closes the control channel");
     gw.await_registration().await;
     assert!(gw.registrations() > registrations);
 }
@@ -1047,4 +1053,29 @@ async fn a_dropped_stop_signal_ends_a_channel_that_cannot_connect() {
         .await
         .expect("with nothing left to stop it, the client ends instead of spinning")
         .unwrap();
+}
+
+/// The harness itself: a wait for one kind of event has one deadline, taken
+/// when the wait starts. Here the control channel reconnects every two seconds
+/// (the Gateway sends no heartbeat), so other events keep arriving more often
+/// than the three-second wait; a wait that restarted on each of them would
+/// never end.
+#[tokio::test]
+#[should_panic(expected = "no live splice from the Gateway within 3s")]
+async fn a_wait_on_the_test_gateway_ends_at_its_deadline_whatever_else_arrives() {
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start(&cp).await;
+    gw.set_wait(Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+    let (addr, _) = spawn_echo_listener();
+    let (_stop, _task) = spawn_client(gateway_config(&gw, addr), &renew);
+    gw.await_registration().await;
+
+    // No dial-back was requested, so no splice will ever come.
+    let outcome = tokio::time::timeout(Duration::from_secs(15), gw.await_splice()).await;
+    assert!(
+        outcome.is_ok(),
+        "the wait outlived its own deadline: it was still running after 15s"
+    );
 }
