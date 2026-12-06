@@ -1,15 +1,20 @@
 # SessionLayer test node - a real OpenSSH server on slim Debian 13 (trixie).
 #
-# Purpose: a controllable, port-mappable sshd for accurate E2E/integration tests
-# (cert-based auth against a session CA, SFTP/SCP, command exec, node-local sshd
-# logs) - NEVER rely on the host's ssh for testing. Used by Testcontainers in
-# every repo (canonical source lives in testing/docker/sshd/; repos vendor it)
-# and by the local docker-compose dev stack.
+# A controllable, port-mappable sshd for end-to-end and integration tests
+# (certificate auth against a session CA, SFTP and SCP, command exec, X11
+# forwarding, node-local sshd logs), so no test relies on the host's ssh. The
+# workspace's testing/docker/sshd/ holds the source; every repository and the
+# docker-compose dev stack use this file unchanged. Keep the copies identical.
 #
-# Cert auth model: node sshd trusts ONLY the session CA via
-# TrustedUserCAKeys. Inject the CA public key at runtime with -e TRUSTED_USER_CA=
-# "<openssh public key line>" (or bind-mount /etc/ssh/trusted_user_ca.pub). The
-# presented user cert must carry a principal matching the login user (deploy|dba).
+# Certificate auth: the node trusts ONLY the session CA, via TrustedUserCAKeys.
+# Inject the CA public key at runtime with -e TRUSTED_USER_CA="<openssh public
+# key line>" (or bind-mount /etc/ssh/trusted_user_ca.pub). The presented user
+# certificate must carry a principal matching the login user (deploy|dba).
+#
+# The base is debian:13-slim pinned by the digest of its multi-platform index, so
+# a moved or deleted tag cannot change or break what the tests run; Dependabot
+# moves the tag and digest together. Testcontainers cannot parse a reference with
+# both when it pre-pulls a base image: it logs a warning and the build pulls it.
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 RUN apt-get update \
@@ -17,6 +22,7 @@ RUN apt-get update \
       openssh-server \
       openssh-client \
       ca-certificates \
+      xauth \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /run/sshd \
  # Dedicated non-root login accounts = the RBAC-resolved Linux principals.
@@ -26,6 +32,7 @@ RUN apt-get update \
  && useradd --create-home --shell /bin/bash -p '*' deploy \
  && useradd --create-home --shell /bin/bash -p '*' dba \
  && passwd --lock root \
+ # Placeholder trusted-CA file, filled in at runtime by the entrypoint.
  && touch /etc/ssh/trusted_user_ca.pub \
  && chmod 644 /etc/ssh/trusted_user_ca.pub
 

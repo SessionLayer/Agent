@@ -21,6 +21,7 @@ updates:
       - "/deploy"
       - "/testing/docker/sshd"
       - "/testing/docker/ssh-client"
+      - "/testing/docker/agent-base"
     schedule:
       interval: weekly
     labels:

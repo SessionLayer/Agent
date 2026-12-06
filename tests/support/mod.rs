@@ -20,6 +20,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
+/// The image the Docker end-to-end tests run the agent binary in: the `FROM` of
+/// `testing/docker/agent-base/Dockerfile`, which pins it by digest and which Dependabot
+/// keeps current.
+pub fn base_image() -> &'static str {
+    static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IMAGE.get_or_init(|| {
+        include_str!("../../testing/docker/agent-base/Dockerfile")
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("FROM "))
+            .map(|r| r.trim().to_owned())
+            .expect("testing/docker/agent-base/Dockerfile has a FROM line")
+    })
+}
+
 pub struct TestCa {
     params: rcgen::CertificateParams,
     key_pem: String,

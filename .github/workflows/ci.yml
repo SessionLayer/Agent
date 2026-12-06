@@ -34,6 +34,11 @@ jobs:
       - name: Verify vendored contracts (contracts.lock)
         run: ./scripts/vendor-contracts.sh --check
 
+      # Every image a test, compose file, Dockerfile or workflow pulls is pinned by
+      # digest, so a moved, re-pushed or deleted tag cannot change what CI runs.
+      - name: Image references are pinned by digest
+        run: ./scripts/check-image-pins.sh
+
       - name: Install protoc
         run: |
           sudo apt-get update

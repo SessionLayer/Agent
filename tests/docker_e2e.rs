@@ -5,10 +5,6 @@ use std::process::Command;
 use std::time::Duration;
 use support::MockCp;
 
-// Pinned by digest (multi-arch index) so a moved tag cannot change what the
-// test runs; the tag is kept for readability only.
-const BASE_IMAGE: &str =
-    "ubuntu:rolling@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd";
 const AGENT_BIN: &str = env!("CARGO_BIN_EXE_sessionlayer-agent");
 
 fn docker_available() -> bool {
@@ -23,7 +19,7 @@ fn docker_available() -> bool {
 
 fn ensure_base_image() -> bool {
     Command::new("docker")
-        .args(["pull", "-q", BASE_IMAGE])
+        .args(["pull", "-q", support::base_image()])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -44,7 +40,7 @@ fn run_agent_container(user: &str, data_dir: &Path, endpoint: &str, token: &str)
             &format!("{AGENT_BIN}:/agent:ro"),
             "-v",
             &format!("{}:/data", data_dir.display()),
-            BASE_IMAGE,
+            support::base_image(),
             "/agent",
             "run",
             "--node-name",
@@ -104,7 +100,7 @@ async fn agent_joins_from_nonroot_container_and_refuses_root() {
         return;
     }
     if !ensure_base_image() {
-        support::missing_prerequisite(&format!("cannot pull {BASE_IMAGE}"));
+        support::missing_prerequisite(&format!("cannot pull {}", support::base_image()));
         return;
     }
 
