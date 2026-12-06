@@ -9,6 +9,9 @@ use support::MockCp;
 use tokio::net::TcpListener;
 
 const AGENT_BIN: &str = env!("CARGO_BIN_EXE_sessionlayer-agent");
+// Same digest-pinned base as tests/docker_e2e.rs.
+const BASE_IMAGE: &str =
+    "ubuntu:rolling@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd";
 const SSHD_IMAGE: &str = "sessionlayer-agent-test-sshd:latest";
 const NODE_IMAGE: &str = "sessionlayer-agent-test-node:latest";
 const NODE_NAME: &str = "node-e2e";
@@ -341,7 +344,7 @@ async fn agent_refuses_root_and_a_non_loopback_splice_target() {
 
     let run = |user: &str, splice: &str, token: String| {
         let mut args = base.clone();
-        args.extend(["--user".into(), user.into(), "ubuntu:rolling".into()]);
+        args.extend(["--user".into(), user.into(), BASE_IMAGE.into()]);
         args.extend([
             "/agent".into(),
             "run".into(),
