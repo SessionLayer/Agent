@@ -70,14 +70,41 @@ fn run_agent_container(user: &str, data_dir: &Path, endpoint: &str, token: &str)
     (out.status.success(), combined)
 }
 
+/// Under CI a missing Docker, base image or fixture fails the Docker E2E tests
+/// instead of skipping them, so the gate cannot go green by not running them.
+#[test]
+fn a_missing_prerequisite_fails_under_ci_and_is_a_skip_otherwise() {
+    for ci in ["true", "TRUE", "1"] {
+        assert!(support::prerequisites_required(Some(ci)), "CI={ci}");
+    }
+    for ci in [None, Some(""), Some("false"), Some("0")] {
+        assert!(!support::prerequisites_required(ci), "CI={ci:?}");
+    }
+
+    let under_ci = std::panic::catch_unwind(|| {
+        support::missing_prerequisite_under(Some("true"), "docker unavailable")
+    });
+    assert!(
+        under_ci.is_err(),
+        "under CI a missing prerequisite must fail the test"
+    );
+    let locally = std::panic::catch_unwind(|| {
+        support::missing_prerequisite_under(None, "docker unavailable")
+    });
+    assert!(
+        locally.is_ok(),
+        "outside CI a missing prerequisite is a skip"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_joins_from_nonroot_container_and_refuses_root() {
     if !docker_available() {
-        eprintln!("skip: docker unavailable");
+        support::missing_prerequisite("docker unavailable");
         return;
     }
     if !ensure_base_image() {
-        eprintln!("skip: cannot pull {BASE_IMAGE}");
+        support::missing_prerequisite(&format!("cannot pull {BASE_IMAGE}"));
         return;
     }
 
