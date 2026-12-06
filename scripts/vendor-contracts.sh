@@ -28,6 +28,7 @@ fi
 RELS=(
   "sessionlayer/controlplane/v1/common.proto"
   "sessionlayer/controlplane/v1/agent.proto"
+  "sessionlayer/controlplane/v1/handshake.proto"
   "sessionlayer/agent/v1/wire.proto"
 )
 SRC_ROOT="$tmp/src/contracts/proto"
@@ -35,6 +36,8 @@ DST_ROOT="proto"
 
 EXTRAS=(
   "$tmp/src/contracts/wire/conformance/frames.json|tests/conformance/frames.json"
+  "$tmp/src/contracts/wire/conformance/negotiation-vectors.json|tests/conformance/negotiation-vectors.json"
+  "$tmp/src/contracts/conformance/grpc-negotiation-vectors.json|tests/conformance/grpc-negotiation-vectors.json"
   "$tmp/src/rust/mtls.rs|src/mtls.rs"
   "$tmp/src/rust/tls.rs|src/tls.rs"
   "$tmp/src/rust/secret.rs|src/secret.rs"
