@@ -54,19 +54,47 @@ pub fn component_info() -> ComponentInfo {
     }
 }
 
+/// The descriptor `--version-json` prints. Its shape is the Control Plane's
+/// `GET /v1/version` body (`VersionInfo` in the OpenAPI contract), so one parser
+/// reads the version of every component. `controlPlaneGatewayGrpc` is the range
+/// of the `sessionlayer.controlplane.v1` gRPC contract this binary speaks to the
+/// Control Plane; `agentGatewayWire` is the Agent<->Gateway wire range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VersionInfo {
     pub component: &'static str,
-    pub semver: &'static str,
-    pub protocol_min: String,
-    pub protocol_max: String,
+    pub version: &'static str,
+    pub protocols: ProtocolRanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolRanges {
+    pub control_plane_gateway_grpc: ProtocolRange,
+    pub agent_gateway_wire: ProtocolRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProtocolRange {
+    pub min: String,
+    pub max: String,
+}
+
+impl ProtocolRange {
+    fn of(min: &ProtocolVersion, max: &ProtocolVersion) -> Self {
+        Self {
+            min: display_version(min),
+            max: display_version(max),
+        }
+    }
 }
 
 pub fn version_info() -> VersionInfo {
     VersionInfo {
         component: COMPONENT_NAME,
-        semver: SEMVER,
-        protocol_min: display_version(&PROTOCOL_MIN),
-        protocol_max: display_version(&PROTOCOL_MAX),
+        version: SEMVER,
+        protocols: ProtocolRanges {
+            control_plane_gateway_grpc: ProtocolRange::of(&PROTOCOL_MIN, &PROTOCOL_MAX),
+            agent_gateway_wire: ProtocolRange::of(&WIRE_PROTOCOL_MIN, &WIRE_PROTOCOL_MAX),
+        },
     }
 }

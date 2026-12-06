@@ -57,13 +57,35 @@ fn display_version_formats_major_minor() {
 }
 
 #[test]
-fn version_info_serialises_to_stable_json() {
+fn version_info_has_the_v1_version_shape() {
     let json = serde_json::to_value(version::version_info()).expect("serialise VersionInfo");
 
-    assert_eq!(json["component"], "SessionLayer Agent");
-    assert_eq!(json["semver"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json["protocol_min"], "1.0");
-    assert_eq!(json["protocol_max"], "1.0");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "component": "SessionLayer Agent",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocols": {
+                "controlPlaneGatewayGrpc": { "min": "1.0", "max": "1.0" },
+                "agentGatewayWire": { "min": "1.0", "max": "1.0" }
+            }
+        })
+    );
+}
+
+#[test]
+fn version_json_flag_prints_the_descriptor() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sessionlayer-agent"))
+        .arg("--version-json")
+        .output()
+        .expect("spawn sessionlayer-agent");
+    assert!(out.status.success(), "exit {:?}", out.status);
+
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    assert_eq!(
+        printed,
+        serde_json::to_value(version::version_info()).unwrap()
+    );
 }
 
 #[test]
