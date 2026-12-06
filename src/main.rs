@@ -495,6 +495,7 @@ async fn run(
         },
         cred,
     );
+    renew_on_sighup(renew.handle());
 
     let drain_deadline = gateway
         .as_ref()
@@ -571,6 +572,32 @@ fn terminal_identity_result(
         }
         None => Err(anyhow::anyhow!("{phase} failed: {error}")),
     }
+}
+
+/// SIGHUP renews the identity now instead of at the next TTL fraction: the
+/// operator's lever after a change on the Control Plane side, or to prove the
+/// renewal path end to end. It reloads nothing else. Unhandled, SIGHUP would
+/// terminate the process.
+fn renew_on_sighup(handle: identity::RenewHandle) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = match signal(SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot listen for SIGHUP; renewal stays on its TTL schedule");
+                return;
+            }
+        };
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                tracing::info!("SIGHUP: renewing the mTLS identity now");
+                handle.trigger().await;
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = handle;
 }
 
 async fn shutdown_signal() {
