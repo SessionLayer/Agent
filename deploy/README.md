@@ -57,15 +57,17 @@ wire-protocol:  1.0 - 1.0  (N-1 window; contracts/wire/agent-gateway-v1.md)
 grpc-contract:  sessionlayer.controlplane.v1  (vendored common.proto + agent.proto + handshake.proto)
 ```
 
-Log output carries ANSI colour escapes whether or not stderr is a terminal, and
-`docker compose logs --no-color` strips only Compose's own service prefix. An
-escape sits between every field name and its `=`, so a grep for `node_name=` over
-a raw `docker logs` matches nothing and reads as if the event never happened.
-Strip the escapes first:
+The log goes to stdout, and is coloured only when stdout is a terminal. Under
+`docker logs`, Kubernetes, journald or a log shipper it is plain text, so field
+names grep as written:
 
 ```bash
-docker logs sessionlayer-agent 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep 'node_name='
+docker logs sessionlayer-agent 2>&1 | grep 'node_name='
 ```
+
+`CLICOLOR_FORCE=1` forces colour without a terminal, for a pager or viewer that
+renders it, and `NO_COLOR=1` turns it off at a terminal. `CLICOLOR_FORCE` wins
+when both are set.
 
 ### Running the published image
 
