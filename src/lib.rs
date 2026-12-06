@@ -7,6 +7,7 @@ pub mod hardening;
 pub mod identity;
 pub mod join;
 pub mod mtls;
+pub mod negotiation;
 pub mod privilege;
 mod secret;
 pub mod supervisor;
@@ -30,7 +31,7 @@ pub const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     "\ncomponent:      SessionLayer Agent",
     "\nwire-protocol:  1.0 - 1.0  (N-1 window; contracts/wire/agent-gateway-v1.md)",
-    "\ngrpc-contract:  sessionlayer.controlplane.v1  (vendored common.proto + agent.proto)"
+    "\ngrpc-contract:  sessionlayer.controlplane.v1  (vendored common.proto + agent.proto + handshake.proto)"
 );
 
 #[derive(Debug, thiserror::Error)]

@@ -44,7 +44,33 @@ service AgentIdentity {
   // identity or a generation mismatch is refused and flagged as a security event
   // (the clone-detection primitive: a cloned credential forks the counter,
   // the stale copy is detected, and both are locked with no auto-clear).
+  //
+  // A generation mismatch is refused with FAILED_PRECONDITION and an
+  // AgentIdentityRefusal whose reason is GENERATION_MISMATCH. That trailer is
+  // the only way an Agent can tell a clone detection from the other
+  // FAILED_PRECONDITION refusals of this RPC, so it MUST be present on that
+  // refusal and on no other.
   rpc RenewAgentIdentity(RenewAgentIdentityRequest) returns (RenewAgentIdentityResponse);
+}
+
+// AgentIdentityRefusal explains a refused AgentIdentity RPC where the Agent has
+// to act on the reason. It is carried as a binary trailer (not as a
+// google.rpc.Status detail) whose key is the message's full name, lowercased,
+// plus "-bin":
+//   sessionlayer.controlplane.v1.agentidentityrefusal-bin
+// and whose value is the serialized message. It names only what the caller
+// already holds - its own identity - so it discloses nothing.
+message AgentIdentityRefusal {
+  AgentIdentityRefusalReason reason = 1;
+}
+
+enum AgentIdentityRefusalReason {
+  AGENT_IDENTITY_REFUSAL_REASON_UNSPECIFIED = 0;
+  // The presented current_generation is not the identity's generation: two
+  // holders of one credential have forked the counter. The CP has locked the
+  // identity and its node before answering. The Agent MUST stop and MUST NOT
+  // retry or re-enroll on its own; it exits with its clone status (3).
+  AGENT_IDENTITY_REFUSAL_REASON_GENERATION_MISMATCH = 1;
 }
 
 message EnrollAgentRequest {
@@ -55,10 +81,12 @@ message EnrollAgentRequest {
   // bound to the resolved node so two nodes get distinct credentials.
   string node_name = 2;
 
-  // The connecting Agent's identity/version, for diagnostics only. Carries NO
-  // secrets. This plane has no runtime version negotiation: unlike CP<->Gateway
-  // gRPC and the Agent<->Gateway wire, nothing calls Handshake.Negotiate here and
-  // the CP does not read this field, so it is not a compatibility gate.
+  // The Agent's identity and its supported gRPC protocol range. Carries NO
+  // secrets. The Agent has already called Handshake.Negotiate; the CP checks the
+  // range again here, because this call changes state. A range with no version
+  // in common with the CP's (an unset one included) is refused with
+  // FAILED_PRECONDITION and a NoCommonVersion trailer, before the proof is
+  // consumed or anything is written.
   ComponentInfo client = 3;
 
   // The method-specific bootstrap proof. Exactly one must be set; an unset or
@@ -128,6 +156,9 @@ message RenewAgentIdentityRequest {
 
   uint64 current_generation = 2;
 
+  // Checked exactly as EnrollAgentRequest.client is: a range with no version in
+  // common with the CP's is refused with FAILED_PRECONDITION and a
+  // NoCommonVersion trailer, before the generation is compared or advanced.
   ComponentInfo client = 3;
 }
 

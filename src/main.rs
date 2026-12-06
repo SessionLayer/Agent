@@ -476,7 +476,8 @@ fn run_update(args: UpdateArgs) -> anyhow::Result<ExitCode> {
 fn exit_status(outcome: &identity::RenewOutcome) -> u8 {
     match outcome {
         identity::RenewOutcome::Shutdown => 0,
-        identity::RenewOutcome::GenerationMismatch { .. } => 3,
+        identity::RenewOutcome::GenerationMismatch { .. }
+        | identity::RenewOutcome::CloneRefused => 3,
         identity::RenewOutcome::RepairNeeded => 4,
     }
 }
@@ -595,19 +596,17 @@ fn terminal_identity_result(
     error: identity::IdentityError,
     phase: &str,
 ) -> anyhow::Result<ExitCode> {
-    let outcome = match &error {
-        identity::IdentityError::GenerationMismatch { expected, got } => {
+    use identity::RenewalDisposition;
+    let outcome = match (&error, identity::classify_renew_error(&error)) {
+        (identity::IdentityError::GenerationMismatch { expected, got }, _) => {
             Some(identity::RenewOutcome::GenerationMismatch {
                 expected: *expected,
                 got: *got,
             })
         }
-        _ if identity::classify_renew_error(&error)
-            == identity::RenewalDisposition::RepairNeeded =>
-        {
-            Some(identity::RenewOutcome::RepairNeeded)
-        }
-        _ => None,
+        (_, RenewalDisposition::Mismatch) => Some(identity::RenewOutcome::CloneRefused),
+        (_, RenewalDisposition::RepairNeeded) => Some(identity::RenewOutcome::RepairNeeded),
+        (_, RenewalDisposition::Transient) => None,
     };
     match outcome {
         Some(outcome) => {
@@ -685,6 +684,7 @@ mod tests {
             }),
             3
         );
+        assert_eq!(exit_status(&identity::RenewOutcome::CloneRefused), 3);
         assert_eq!(exit_status(&identity::RenewOutcome::RepairNeeded), 4);
     }
 

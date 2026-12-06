@@ -13,12 +13,12 @@ fn component_info_advertises_agent_identity() {
 }
 
 #[test]
-fn supported_protocol_range_is_exactly_1_0() {
+fn supported_protocol_range_is_exactly_1_1() {
     let min: ProtocolVersion = version::PROTOCOL_MIN;
     let max: ProtocolVersion = version::PROTOCOL_MAX;
 
-    assert_eq!(min, ProtocolVersion { major: 1, minor: 0 });
-    assert_eq!(max, ProtocolVersion { major: 1, minor: 0 });
+    assert_eq!(min, ProtocolVersion { major: 1, minor: 1 });
+    assert_eq!(max, ProtocolVersion { major: 1, minor: 1 });
     assert_eq!(min, max);
 
     let info = version::component_info();
@@ -66,7 +66,7 @@ fn version_info_has_the_v1_version_shape() {
             "component": "SessionLayer Agent",
             "version": env!("CARGO_PKG_VERSION"),
             "protocols": {
-                "controlPlaneGatewayGrpc": { "min": "1.0", "max": "1.0" },
+                "controlPlaneGatewayGrpc": { "min": "1.1", "max": "1.1" },
                 "agentGatewayWire": { "min": "1.0", "max": "1.0" }
             }
         })
