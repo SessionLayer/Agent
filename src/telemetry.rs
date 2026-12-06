@@ -26,12 +26,43 @@ impl Drop for Guard {
     }
 }
 
+/// Whether the log carries ANSI colour. Colour is for a person at a terminal:
+/// under journald, a container runtime, a file or a log shipper the escapes land
+/// in the stored text and split every field name from its `=`, so a search for
+/// `node_name=` finds nothing. Colour therefore follows whether stdout, where the
+/// log is written, is a terminal. `NO_COLOR` (any non-empty value) turns it off,
+/// and `CLICOLOR_FORCE` (any non-empty value but `0`) turns it on, over both.
+pub fn log_ansi() -> bool {
+    use std::io::IsTerminal;
+    log_ansi_with(
+        std::io::stdout().is_terminal(),
+        std::env::var("NO_COLOR").ok().as_deref(),
+        std::env::var("CLICOLOR_FORCE").ok().as_deref(),
+    )
+}
+
+/// [`log_ansi`] with its inputs given: whether stdout is a terminal, and the
+/// values of `NO_COLOR` and `CLICOLOR_FORCE`.
+pub fn log_ansi_with(
+    stdout_is_terminal: bool,
+    no_color: Option<&str>,
+    clicolor_force: Option<&str>,
+) -> bool {
+    if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    stdout_is_terminal
+}
+
 pub fn init(filter: Option<&str>) -> Guard {
     let env_filter = match filter {
         Some(f) => EnvFilter::new(f),
         None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
     };
-    let fmt_layer = fmt::layer().with_target(true);
+    let fmt_layer = fmt::layer().with_target(true).with_ansi(log_ansi());
 
     let (otel_layer, provider, runtime) = match otlp_pipeline() {
         Some((layer, provider, runtime)) => (Some(layer), Some(provider), Some(runtime)),
@@ -112,4 +143,36 @@ fn otlp_pipeline() -> Option<(
 
     drop(_enter);
     Some((layer, provider, runtime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_colour_follows_the_terminal_unless_an_option_says_otherwise() {
+        // journald, a container runtime, a file: no terminal, no escapes.
+        assert!(!log_ansi_with(false, None, None));
+        assert!(log_ansi_with(true, None, None));
+
+        assert!(
+            !log_ansi_with(true, Some("1"), None),
+            "NO_COLOR turns it off"
+        );
+        assert!(
+            log_ansi_with(true, Some(""), None),
+            "an empty NO_COLOR is unset"
+        );
+
+        assert!(
+            log_ansi_with(false, None, Some("1")),
+            "CLICOLOR_FORCE turns it on"
+        );
+        assert!(
+            log_ansi_with(false, Some("1"), Some("1")),
+            "and wins over NO_COLOR"
+        );
+        assert!(!log_ansi_with(false, None, Some("0")));
+        assert!(!log_ansi_with(false, None, Some("")));
+    }
 }

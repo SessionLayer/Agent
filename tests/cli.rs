@@ -174,3 +174,39 @@ fn help_documents_every_exit_code() {
     }
     assert!(out.contains("usage error"), "{out}");
 }
+
+/// The bare binary logs one event, `SessionLayer Agent ready`, and exits. Its log
+/// goes to a pipe here, which is what journald, a container runtime and a log
+/// shipper all give it.
+fn ready_event(env: &[(&str, &str)]) -> String {
+    let out = Command::new(AGENT_BIN)
+        .env_remove("RUST_LOG")
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .envs(env.iter().copied())
+        .output()
+        .expect("spawn the agent binary");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    stdout
+        .lines()
+        .find(|l| l.contains("SessionLayer Agent ready"))
+        .unwrap_or_else(|| panic!("no ready event in {stdout:?}"))
+        .to_string()
+}
+
+#[test]
+fn a_log_written_to_a_pipe_carries_no_ansi_escapes() {
+    let line = ready_event(&[]);
+    assert!(!line.contains('\x1b'), "escape sequences in {line:?}");
+    assert!(
+        line.contains(" component=") && line.contains(" semver="),
+        "field names are not plain in {line:?}"
+    );
+}
+
+#[test]
+fn clicolor_force_turns_colour_on_when_no_terminal_would() {
+    let line = ready_event(&[("CLICOLOR_FORCE", "1")]);
+    assert!(line.contains("\x1b["), "no colour in {line:?}");
+}
