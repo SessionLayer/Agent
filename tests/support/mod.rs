@@ -416,6 +416,16 @@ impl MockCp {
             .map(|r| r.generation)
     }
 
+    /// The agent currently holding this node's identity, once it has enrolled.
+    pub fn active_agent(&self, node_name: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .node_active_agent
+            .get(node_name)
+            .cloned()
+    }
+
     pub fn is_node_locked(&self, node_name: &str) -> bool {
         self.state.lock().unwrap().locked_nodes.contains(node_name)
     }

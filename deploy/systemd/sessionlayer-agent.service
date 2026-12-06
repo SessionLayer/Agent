@@ -11,6 +11,8 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=/etc/sessionlayer/agent.env
 ExecStart=/usr/local/bin/sessionlayer-agent run $SESSIONLAYER_AGENT_ARGS
+# `systemctl kill -s HUP sessionlayer-agent` renews the identity now instead of
+# at its next scheduled renewal. SIGHUP reloads nothing else.
 
 # Exit 3 (generation mismatch - the Control Plane has auto-locked this identity)
 # and exit 4 (identity refused, repair needed) are terminal by contract. Looping
