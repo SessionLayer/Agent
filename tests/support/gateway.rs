@@ -86,10 +86,16 @@ pub enum GwEvent {
     Result(DialBackResult),
     Spliced(Box<DialBackConn>),
     DialBackFailed(String),
+    /// The Agent sent `ERROR`; `version` is the frame's VER byte.
+    AgentError {
+        version: u8,
+        error: WireError,
+    },
 }
 
 enum Cmd {
     Send(Vec<u8>),
+    Raw(Message),
     Close,
 }
 
@@ -133,6 +139,22 @@ impl DialBackConn {
                 Some(Err(_)) | None => return None,
             }
         }
+    }
+
+    /// Sends a WebSocket message as it is, well-formed frame or not.
+    pub async fn send_raw(&mut self, msg: Message) {
+        self.ws.send(msg).await.expect("send a raw message");
+    }
+
+    /// Everything the Agent sends from here until the connection is gone.
+    pub async fn read_to_end(&mut self) -> Vec<Message> {
+        let mut got = Vec::new();
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_secs(20), self.ws.next()).await
+        {
+            got.push(msg);
+        }
+        got
     }
 
     pub async fn read_exactly(&mut self, want: usize) -> Vec<u8> {
@@ -472,6 +494,21 @@ impl TestGateway {
         tx.send(Cmd::Send(frame)).await.expect("control channel up");
     }
 
+    /// Sends a WebSocket message on the control channel as it is.
+    pub async fn send_control_raw(&self, msg: Message) {
+        let tx = self.current_control().await;
+        tx.send(Cmd::Raw(msg)).await.expect("control channel up");
+    }
+
+    pub async fn await_agent_error(&mut self) -> (u8, WireError) {
+        loop {
+            match self.next_event().await {
+                GwEvent::AgentError { version, error } => return (version, error),
+                _ => continue,
+            }
+        }
+    }
+
     pub async fn drop_control(&self) {
         let tx = self.current_control().await;
         let _ = tx.send(Cmd::Close).await;
@@ -585,6 +622,11 @@ async fn serve_control(
                         break;
                     }
                 }
+                Some(Cmd::Raw(msg)) => {
+                    if ws.send(msg).await.is_err() {
+                        break;
+                    }
+                }
                 Some(Cmd::Close) | None => break,
             },
 
@@ -617,8 +659,11 @@ async fn serve_control(
                         let _ = events.send(GwEvent::Result(r));
                     }
                     t if t == MsgType::Error as u8 => {
-                        let e = WireError::decode(&frame.payload[..]).expect("ERROR payload");
-                        let _ = events.send(GwEvent::DialBackFailed(format!("agent ERROR: {e:?}")));
+                        let error = WireError::decode(&frame.payload[..]).expect("ERROR payload");
+                        let _ = events.send(GwEvent::AgentError {
+                            version: frame.version,
+                            error,
+                        });
                         break;
                     }
                     other => panic!("unexpected type {other:#04x} on the control channel"),

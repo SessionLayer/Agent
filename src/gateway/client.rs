@@ -3,16 +3,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 use tracing::Instrument;
 
 use crate::config::{GatewayConfig, GatewayEndpoint};
+use crate::gateway::guard::FrameGuard;
 use crate::gateway::transport::{self, GatewayWs, CONTROL_PATH};
 use crate::gateway::wire::{self, Inbound, Role};
-use crate::gateway::{GatewayError, Negotiated};
+use crate::gateway::{close_with_protocol_error, GatewayError, Negotiated};
 use crate::identity::{jittered_backoff, Credential, RenewHandle};
-use crate::proto::wire::{DialBackErrorCode, DialBackRequest, DialBackResult};
+use crate::negotiation::{self, VersionRange};
+use crate::proto::wire::{DialBackErrorCode, DialBackRequest, DialBackResult, GatewayHelloAck};
 use crate::version;
 
 const MIN_HEARTBEAT: Duration = Duration::from_secs(1);
@@ -194,17 +198,20 @@ impl ControlChannel {
             "registered on a Gateway control channel"
         );
 
-        self.serve_frames(ws, negotiated, cred, stop).await
+        let ended = self.serve_frames(&mut ws, negotiated, cred, stop).await;
+        if matches!(&ended, Ended::Fault(e) if e.is_protocol_error()) {
+            close_with_protocol_error(&mut ws, negotiated.version).await;
+        }
+        ended
     }
 
     async fn serve_frames(
         &self,
-        ws: GatewayWs,
+        ws: &mut GatewayWs,
         negotiated: Negotiated,
         cred: &Credential,
         stop: &mut watch::Receiver<bool>,
     ) -> Ended {
-        let (mut sink, mut stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(16);
         let mut rotated = self.shared.renew.subscribe();
         rotated.mark_unchanged();
@@ -221,7 +228,7 @@ impl ControlChannel {
                 _ = rotated.changed() => return Ended::CredentialRotated,
 
                 Some(frame) = out_rx.recv() => {
-                    if let Err(e) = sink.send(Message::Binary(frame.into())).await {
+                    if let Err(e) = ws.send(Message::Binary(frame.into())).await {
                         return Ended::Fault(GatewayError::Io {
                             what: "control channel",
                             reason: e.to_string(),
@@ -238,13 +245,12 @@ impl ControlChannel {
                     });
                 }
 
-                msg = stream.next() => {
+                msg = ws.next() => {
                     let msg = match msg {
                         Some(Ok(m)) => m,
-                        Some(Err(e)) => return Ended::Fault(GatewayError::Io {
-                            what: "control channel",
-                            reason: e.to_string(),
-                        }),
+                        Some(Err(e)) => {
+                            return Ended::Fault(GatewayError::from_read("control channel", e))
+                        }
                         None => return Ended::Fault(GatewayError::Closed),
                     };
 
@@ -269,7 +275,7 @@ impl ControlChannel {
                     match inbound {
                         Inbound::Ping(p) => {
                             let pong = wire::out::pong(negotiated.version, p.nonce);
-                            if let Err(e) = sink.send(Message::Binary(pong.into())).await {
+                            if let Err(e) = ws.send(Message::Binary(pong.into())).await {
                                 return Ended::Fault(GatewayError::Io {
                                     what: "control channel",
                                     reason: e.to_string(),
@@ -504,13 +510,43 @@ fn binary_payload(msg: Message) -> Result<Option<Vec<u8>>, GatewayError> {
     }
 }
 
-pub(crate) async fn preface(
-    ws: &mut GatewayWs,
+/// Runs the connection preface. A `HELLO_ACK` the Agent accepts moves the
+/// frame bound from the ceiling to the negotiated `max_frame_bytes` before this
+/// returns, so the next frame is already held to it. A protocol error is
+/// answered with `ERROR` (carrying `protocol_max.major`, since no version has
+/// been negotiated) and a close.
+pub(crate) async fn preface<S>(
+    ws: &mut WebSocketStream<FrameGuard<S>>,
     role: Role,
     timeout: Duration,
-) -> Result<Negotiated, GatewayError> {
-    let ver = version::WIRE_PROTOCOL_MAJOR as u8;
+) -> Result<Negotiated, GatewayError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let ver = version::WIRE_PROTOCOL_MAX.major as u8;
+    match exchange_preface(ws, ver, role, timeout).await {
+        Ok(negotiated) => {
+            ws.get_ref().bound().set(negotiated.max_frame_bytes);
+            Ok(negotiated)
+        }
+        Err(e) => {
+            if e.is_protocol_error() {
+                close_with_protocol_error(ws, ver).await;
+            }
+            Err(e)
+        }
+    }
+}
 
+async fn exchange_preface<S>(
+    ws: &mut WebSocketStream<FrameGuard<S>>,
+    ver: u8,
+    role: Role,
+    timeout: Duration,
+) -> Result<Negotiated, GatewayError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let hello = wire::out::hello(ver, version::wire_component_info());
     ws.send(Message::Binary(hello.into()))
         .await
@@ -526,25 +562,28 @@ pub(crate) async fn preface(
     let bytes = match msg {
         Some(Ok(m)) => binary_payload(m)?
             .ok_or_else(|| GatewayError::Preface("expected HELLO_ACK".to_string()))?,
-        Some(Err(e)) => {
-            return Err(GatewayError::Io {
-                what: "preface",
-                reason: e.to_string(),
-            })
-        }
+        Some(Err(e)) => return Err(GatewayError::from_read("preface", e)),
         None => return Err(GatewayError::Closed),
     };
 
     match wire::decode(&bytes, ver, wire::MAX_FRAME_BYTES_CEILING, role)? {
-        Inbound::HelloAck(ack) => negotiated_from(ack),
+        Inbound::HelloAck(ack) => check_hello_ack(&version::WIRE_PROTOCOL_RANGE, &ack),
         Inbound::VersionReject(rej) => Err(GatewayError::VersionRejected {
             gateway_min: rej.gateway_min.map(fmt_version).unwrap_or_default(),
             gateway_max: rej.gateway_max.map(fmt_version).unwrap_or_default(),
         }),
-        other => Err(GatewayError::Preface(format!(
-            "expected HELLO_ACK, got {:?}",
-            other.msg_type()
-        ))),
+        Inbound::Error(err) => {
+            tracing::warn!(
+                code = err.code,
+                message = %err.message.escape_debug(),
+                "Gateway answered HELLO with a protocol error; closing"
+            );
+            Err(GatewayError::Closed)
+        }
+        other => Err(GatewayError::Unexpected {
+            expected: "HELLO_ACK",
+            got: other.msg_type(),
+        }),
     }
 }
 
@@ -552,27 +591,38 @@ fn fmt_version(v: crate::proto::ProtocolVersion) -> String {
     format!("{}.{}", v.major, v.minor)
 }
 
-fn negotiated_from(ack: crate::proto::wire::GatewayHelloAck) -> Result<Negotiated, GatewayError> {
-    let selected = ack.selected.ok_or_else(|| {
-        GatewayError::Preface("HELLO_ACK carried no selected version".to_string())
-    })?;
-
-    let (min, max) = (version::WIRE_PROTOCOL_MIN, version::WIRE_PROTOCOL_MAX);
-    let in_range = selected.major == min.major
-        && selected.major == max.major
-        && selected.minor >= min.minor
-        && selected.minor <= max.minor;
-    if !in_range {
-        return Err(GatewayError::Preface(format!(
-            "Gateway selected protocol {}.{}, which is outside our advertised {}.{}-{}.{}",
-            selected.major, selected.minor, min.major, min.minor, max.major, max.minor
+/// The Agent's check of a `HELLO_ACK` (agent-gateway-v1.md §3), for an Agent
+/// that advertised `own`. `selected` must be the version the resolution rule
+/// picks from `own` and the range in `HELLO_ACK.component`; a missing
+/// `component` or `selected` fails that check. Both negotiated parameters must
+/// be inside their bounds. Every refusal is a protocol error.
+pub fn check_hello_ack(
+    own: &VersionRange,
+    ack: &GatewayHelloAck,
+) -> Result<Negotiated, GatewayError> {
+    let Some(selected) = ack.selected else {
+        return Err(GatewayError::HelloAck(
+            "it carries no selected version".to_string(),
+        ));
+    };
+    if ack.component.is_none() {
+        return Err(GatewayError::HelloAck(
+            "it carries no component, so the Gateway's range is unknown".to_string(),
+        ));
+    }
+    let gateway = VersionRange::advertised_by(ack.component.as_ref());
+    if !negotiation::selected_is_resolved(own, &gateway, Some(&selected)) {
+        return Err(GatewayError::HelloAck(format!(
+            "it selects protocol {}, which is not what this Agent's {own} and the \
+             Gateway's {gateway} resolve to",
+            fmt_version(selected)
         )));
     }
 
     let heartbeat = Duration::from_secs(u64::from(ack.heartbeat_interval_secs));
     if heartbeat < MIN_HEARTBEAT || heartbeat > MAX_HEARTBEAT {
-        return Err(GatewayError::Preface(format!(
-            "Gateway proposed a {}s heartbeat, outside the accepted {}s-{}s \
+        return Err(GatewayError::HelloAck(format!(
+            "it proposes a {}s heartbeat, outside the accepted {}s-{}s \
              (a channel with no usable liveness probe would strand the node silently)",
             ack.heartbeat_interval_secs,
             MIN_HEARTBEAT.as_secs(),
@@ -583,8 +633,8 @@ fn negotiated_from(ack: crate::proto::wire::GatewayHelloAck) -> Result<Negotiate
     if ack.max_frame_bytes < wire::MIN_FRAME_BYTES
         || ack.max_frame_bytes > wire::MAX_FRAME_BYTES_CEILING
     {
-        return Err(GatewayError::Preface(format!(
-            "Gateway proposed max_frame_bytes {}, outside the accepted {}-{}",
+        return Err(GatewayError::HelloAck(format!(
+            "it proposes max_frame_bytes {}, outside the accepted {}-{}",
             ack.max_frame_bytes,
             wire::MIN_FRAME_BYTES,
             wire::MAX_FRAME_BYTES_CEILING
@@ -611,12 +661,20 @@ fn random_sample() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::wire::GatewayHelloAck;
     use crate::proto::ProtocolVersion;
+
+    fn negotiated_from(ack: GatewayHelloAck) -> Result<Negotiated, GatewayError> {
+        check_hello_ack(&version::WIRE_PROTOCOL_RANGE, &ack)
+    }
 
     fn ack(major: u32, minor: u32, heartbeat: u32, max_frame: u32) -> GatewayHelloAck {
         GatewayHelloAck {
-            component: None,
+            component: Some(crate::proto::ComponentInfo {
+                name: "SessionLayer Gateway".to_string(),
+                semver: "1.0.0".to_string(),
+                protocol_min: Some(ProtocolVersion { major: 1, minor: 0 }),
+                protocol_max: Some(ProtocolVersion { major: 1, minor: 0 }),
+            }),
             selected: Some(ProtocolVersion { major, minor }),
             heartbeat_interval_secs: heartbeat,
             max_frame_bytes: max_frame,
