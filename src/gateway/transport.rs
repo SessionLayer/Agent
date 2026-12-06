@@ -91,7 +91,7 @@ fn tls_config(cred: &Credential) -> Result<rustls::ClientConfig, GatewayError> {
     );
     let (certs, key) = client_auth_material(cred)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| GatewayError::TrustAnchor(format!("TLS protocol versions: {e}")))?

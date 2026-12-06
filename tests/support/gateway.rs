@@ -261,7 +261,7 @@ impl TestGateway {
                 .add(rustls::pki_types::CertificateDer::from(anchor))
                 .unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(sessionlayer_agent::tls::ring_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             roots.into(),
             provider.clone(),
