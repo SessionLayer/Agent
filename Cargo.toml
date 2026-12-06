@@ -37,6 +37,12 @@ prost = "0.14"
 # crypto provider before any TLS is negotiated). ring backend; TLS 1.3-only by
 # construction (no `tls12`) - both ends of the Agent's plane are first-party.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+# rustls 0.23.48 deprecates its own ring provider constructor, so the vendored
+# src/tls.rs assembles the provider itself: ring for randomness and keys, and
+# webpki's ring signature verification algorithms. Both are already in the tree
+# through rustls; these entries only let src/tls.rs name them.
+ring = "0.17"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
