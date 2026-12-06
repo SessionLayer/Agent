@@ -10,6 +10,11 @@ updates:
       - rust
     commit-message:
       prefix: deps
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: docker
     directories:
@@ -23,6 +28,11 @@ updates:
       - docker
     commit-message:
       prefix: deps
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: "/"
@@ -33,3 +43,8 @@ updates:
       - ci
     commit-message:
       prefix: ci
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
