@@ -382,6 +382,15 @@ mod tests {
             endpoint("wss://gw-a.test:8443", "az-b"),
         ];
         assert!(matches!(dup.validate(), Err(ConfigError::Invalid { .. })));
+
+        dup.endpoints = vec![
+            endpoint("wss://gw-a.test:8443", "az-a"),
+            endpoint("wss://GW-A.Test:8443", "az-b"),
+        ];
+        assert!(
+            matches!(dup.validate(), Err(ConfigError::Invalid { .. })),
+            "one Gateway spelled in two cases is still one Gateway"
+        );
     }
 
     #[test]
