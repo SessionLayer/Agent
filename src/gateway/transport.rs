@@ -27,6 +27,10 @@ pub(crate) fn host_of(endpoint: &str) -> Option<String> {
     uri.host().map(|h| h.to_string())
 }
 
+/// The `host:port` a Gateway endpoint names, normalized so that two spellings of
+/// one Gateway compare equal: wss only, port 443 when none is given, IPv6 in
+/// brackets, and the host lowercased (DNS names compare case-insensitively).
+/// Dial-back affinity is a comparison of two of these.
 pub(crate) fn authority_of(endpoint: &str) -> Result<String, GatewayError> {
     let uri: Uri = endpoint.parse().map_err(|_| GatewayError::Endpoint {
         endpoint: endpoint.to_string(),
@@ -41,10 +45,13 @@ pub(crate) fn authority_of(endpoint: &str) -> Result<String, GatewayError> {
             });
         }
     }
-    let host = uri.host().ok_or_else(|| GatewayError::Endpoint {
-        endpoint: endpoint.to_string(),
-        reason: "no host".to_string(),
-    })?;
+    let host = uri
+        .host()
+        .ok_or_else(|| GatewayError::Endpoint {
+            endpoint: endpoint.to_string(),
+            reason: "no host".to_string(),
+        })?
+        .to_ascii_lowercase();
     let port = uri.port_u16().unwrap_or(443);
     Ok(if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -185,6 +192,26 @@ mod tests {
         );
         assert_eq!(authority_of("wss://gw.example").unwrap(), "gw.example:443");
         assert_eq!(authority_of("wss://[::1]:9443").unwrap(), "[::1]:9443");
+    }
+
+    #[test]
+    fn authority_lowercases_the_host_so_case_never_breaks_affinity() {
+        assert_eq!(
+            authority_of("wss://GW-A.Example.COM:9444").unwrap(),
+            "gw-a.example.com:9444"
+        );
+        assert_eq!(
+            authority_of("wss://GW-A.Example.COM:9444").unwrap(),
+            authority_of("wss://gw-a.example.com:9444").unwrap()
+        );
+        assert_eq!(
+            authority_of("wss://[FE80::1]:9444").unwrap(),
+            authority_of("wss://[fe80::1]:9444").unwrap()
+        );
+        assert_ne!(
+            authority_of("wss://GW-A.example.com:9444").unwrap(),
+            authority_of("wss://gw-b.example.com:9444").unwrap()
+        );
     }
 
     #[test]

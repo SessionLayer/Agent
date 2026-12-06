@@ -381,6 +381,11 @@ mod tests {
         );
         assert!(configured_endpoint(&config, "wss://gw-b.example:8443").is_some());
 
+        assert!(
+            configured_endpoint(&config, "wss://GW-A.Example:8443").is_some(),
+            "a host differing only in case is the same Gateway"
+        );
+
         for pivot in [
             "wss://gw-a.example:9999",
             "wss://evil.example:8443",
