@@ -145,9 +145,18 @@ struct ControlChannel {
 impl ControlChannel {
     async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut backoff = self.shared.config.backoff_initial;
+        // A rotation closes the channel on purpose to reconnect with the new
+        // certificate. Its place in the reachable count is held over that
+        // reconnect, so a renewal is not reported as the node going unreachable:
+        // the new channel takes the place over once it registers, and a
+        // reconnect that fails gives it up, which reports a real loss as before.
+        let mut rotating: Option<Reachability<'_>> = None;
         while !*stop.borrow() {
             let cred = self.shared.renew.current();
-            match self.serve_once(&cred, &mut stop, &mut backoff).await {
+            match self
+                .serve_once(&cred, &mut stop, &mut backoff, &mut rotating)
+                .await
+            {
                 Ended::Stopped => break,
                 Ended::CredentialRotated => {
                     tracing::info!(
@@ -157,6 +166,7 @@ impl ControlChannel {
                     continue;
                 }
                 Ended::Fault(err) => {
+                    drop(rotating.take());
                     let delay = jittered_backoff(backoff, random_sample());
                     tracing::warn!(
                         endpoint = %self.endpoint.url,
@@ -181,11 +191,12 @@ impl ControlChannel {
         }
     }
 
-    async fn serve_once(
-        &self,
+    async fn serve_once<'a>(
+        &'a self,
         cred: &Credential,
         stop: &mut watch::Receiver<bool>,
         backoff: &mut Duration,
+        rotating: &mut Option<Reachability<'a>>,
     ) -> Ended {
         let mut ws = match transport::connect(
             &self.endpoint.url,
@@ -207,7 +218,10 @@ impl ControlChannel {
             };
 
         *backoff = self.shared.config.backoff_initial;
-        let _registered = Reachability::register(&self.shared, &self.endpoint);
+        let registered = Reachability::register(&self.shared, &self.endpoint);
+        // Registered first, so the place held over a rotation is handed over
+        // without the count passing through zero.
+        drop(rotating.take());
         tracing::info!(
             agent_id = %cred.agent_id,
             node_name = %cred.node_name,
@@ -222,6 +236,9 @@ impl ControlChannel {
         let ended = self.serve_frames(&mut ws, negotiated, cred, stop).await;
         if matches!(&ended, Ended::Fault(e) if e.is_protocol_error()) {
             close_with_protocol_error(&mut ws, negotiated.version).await;
+        }
+        if matches!(ended, Ended::CredentialRotated) {
+            *rotating = Some(registered);
         }
         ended
     }

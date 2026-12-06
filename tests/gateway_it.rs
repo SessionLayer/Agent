@@ -1079,3 +1079,137 @@ async fn a_wait_on_the_test_gateway_ends_at_its_deadline_whatever_else_arrives()
         "the wait outlived its own deadline: it was still running after 15s"
     );
 }
+
+/// What the code under test logs on this thread, as plain text. The test runtime
+/// is current-thread, so the client and the renew loop log here, and no other
+/// test does.
+struct LogCapture {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+#[derive(Clone)]
+struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn start() -> Self {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = CaptureWriter(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        Self { buf, _guard: guard }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+    }
+
+    fn unreachable_errors(&self) -> usize {
+        self.text()
+            .lines()
+            .filter(|l| l.contains("ERROR") && l.contains("UNREACHABLE"))
+            .count()
+    }
+}
+
+/// A renewal reconnects the control channel with the new certificate. That is
+/// planned, and must not be reported as the node going unreachable: with 24 h
+/// certificates it would be a false ERROR roughly every 16 h on every node. A
+/// real loss of every channel is still reported, and so is a reconnect after a
+/// renewal that fails.
+#[tokio::test]
+async fn a_renewal_reconnects_without_reporting_the_node_unreachable() {
+    let logs = LogCapture::start();
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start_with(
+        &cp,
+        GwOptions {
+            // No heartbeat falls due during the test, so only the renewal and
+            // the Gateway's own drop end the channel.
+            heartbeat_secs: 30,
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+    let handle = renew.handle();
+    let (splice_addr, _) = spawn_echo_listener();
+    let (_stop, _task) = spawn_client(gateway_config(&gw, splice_addr), &renew);
+    let (_renew_stop, renew_stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(renew.run(Box::pin(async move {
+        let _ = renew_stopped.await;
+    })));
+    gw.await_registration().await;
+
+    let generation = handle.current().generation;
+    handle.trigger().await;
+    gw.await_registration().await;
+    assert!(
+        handle.current().generation > generation,
+        "the identity renewed"
+    );
+    assert_eq!(
+        gw.registrations(),
+        2,
+        "the renewal reconnected the channel once"
+    );
+    assert!(
+        logs.text()
+            .contains("credential rotated - reconnecting with the new certificate"),
+        "{}",
+        logs.text()
+    );
+    assert_eq!(
+        logs.unreachable_errors(),
+        0,
+        "a renewal reported the node unreachable:\n{}",
+        logs.text()
+    );
+
+    // The Gateway drops the only channel: the node is unreachable until it is back.
+    gw.drop_control().await;
+    gw.await_registration().await;
+    assert_eq!(
+        logs.unreachable_errors(),
+        1,
+        "losing the only channel is reported:\n{}",
+        logs.text()
+    );
+
+    // A renewal whose reconnect fails gives up the place it held, and reports it.
+    // Dropping the test Gateway stops it accepting; the channel already up stays
+    // up until the renewal closes it.
+    drop(gw);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        logs.unreachable_errors(),
+        1,
+        "the channel must outlive the accept loop, or this step proves nothing:\n{}",
+        logs.text()
+    );
+    handle.trigger().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while logs.unreachable_errors() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a renewal whose reconnect failed was not reported:\n{}",
+            logs.text()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
