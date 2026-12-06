@@ -14,6 +14,9 @@ credential is either a Secret you name or a token the kubelet projects.
 ## Install
 
 ```bash
+# On every node, first: the Agent's identity directory (see below).
+install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
+
 kubectl -n sessionlayer create configmap sessionlayer-bootstrap-ca --from-file=ca.pem=cp-ca.pem
 
 helm install ag deploy/helm/sessionlayer-agent \
@@ -49,17 +52,31 @@ happens on every pod restart — a node reboot, an image bump, a rollout — whi
 for a DaemonSet is routine, and it happens whichever `join.method` you use,
 because the refusal is on the identity, not on the credential.
 
-`persistence.enabled=true` keeps the identity on the node, where the systemd
-deployment keeps it too. Create the directory first, owned by the container's
-uid:
+Persistence is therefore on by default: the identity is kept in a `hostPath`
+on the node, where the systemd deployment keeps it too. Before installing,
+create the directory on every node, owned by the container's uid:
 
 ```bash
 install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
 ```
 
-Kubernetes creates a `hostPath` root-owned `0755` and `fsGroup` does not apply
-to one, so the Agent cannot write a directory Kubernetes made for it. That step
-is yours; the chart does not run a privileged init container to do it for you.
+`persistence.type` is `Directory`, so a node where that step has not run holds
+its pod in `ContainerCreating` with an event that names the path:
+
+```text
+MountVolume.SetUp failed for volume "data" : hostPath type check failed: /var/lib/sessionlayer-agent is not a directory
+```
+
+A node added later needs the same step before its pod can start, so for a node
+pool that scales, put it in the node's bootstrap (cloud-init, user data or
+machine config). `DirectoryOrCreate` would let the kubelet create the directory
+instead, but root-owned `0755`, and `fsGroup` does not apply to a `hostPath`:
+the Agent could not write its identity, and the failure would surface inside
+the container rather than on the pod. The step is yours; the chart does not run
+a privileged init container to do it for you.
+
+`persistence.enabled=false` puts the identity in an `emptyDir`, which is fine
+for a throwaway cluster and nothing else.
 
 ## hostNetwork and the splice
 
@@ -155,6 +172,9 @@ seconds covers the drain deadline and the in-flight renewal underneath it.
 | `maxConcurrentSplices` | `32` | |
 | `drainDeadlineSecs` | `30` | |
 | `dataDir` | `/var/lib/sessionlayer-agent` | The only writable path, matching the in-process Landlock rule. |
+| `persistence.enabled` | `true` | Off puts `dataDir` in an `emptyDir`, and every pod restart then ends in exit 4. See above. |
+| `persistence.hostPath` | `/var/lib/sessionlayer-agent` | The node directory mounted at `dataDir`. Create it first, owned by the container's uid. |
+| `persistence.type` | `Directory` | `DirectoryOrCreate` makes a root-owned directory the Agent cannot write. See above. |
 | `hostNetwork` | `false` | Rendering refuses this value. See above. |
 | `dnsPolicy` | `""` | Empty derives `ClusterFirstWithHostNet` when `hostNetwork` is on. |
 | `extraArgs` | `[]` | |

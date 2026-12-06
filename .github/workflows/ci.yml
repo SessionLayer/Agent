@@ -330,6 +330,72 @@ jobs:
           refuse "/image/digest" \
             helm lint "$CHART" -f "$prod" --set image.digest=sha256:abc
 
+      # The identity in dataDir has to outlive the pod. In an emptyDir it does
+      # not, and the next start is refused by the Control Plane (exit 4) and
+      # stays down until someone deletes the node by hand.
+      - name: Assert the identity survives a pod restart by default
+        run: |
+          set -euo pipefail
+          prod="$CHART/ci/production-values.yaml"
+          raw=deploy/kubernetes/agent-daemonset.yaml
+
+          if grep -q '^persistence:' "$prod"; then
+            echo "::error::$prod sets persistence, so the first check below no longer reads the chart's own default"
+            exit 1
+          fi
+
+          # The data volume, from its name to the line after its source.
+          data_volume() {
+            grep -A3 '^        - name: data$'
+          }
+          render() {
+            helm template chart-ci "$CHART" -f "$prod" "$@" --show-only templates/daemonset.yaml
+          }
+
+          want=$(printf '%s\n' \
+            '        - name: data' \
+            '          hostPath:' \
+            '            path: "/var/lib/sessionlayer-agent"' \
+            '            type: Directory')
+          got=$(render | data_volume)
+          [ "$got" = "$want" ] || {
+            echo "::error::the default data volume is not the node directory with type Directory. DirectoryOrCreate makes it root-owned and unwritable by uid 65532, and an emptyDir loses the identity. Rendered:"
+            printf '%s\n' "$got"
+            exit 1
+          }
+          echo "default data volume: hostPath /var/lib/sessionlayer-agent, type Directory"
+
+          render | grep -A1 '^            - name: data$' \
+            | grep -x '              mountPath: /var/lib/sessionlayer-agent' >/dev/null \
+            || { echo "::error::the data volume is not mounted at dataDir, where the binary writes its identity"; exit 1; }
+
+          got=$(render --set persistence.hostPath=/srv/sl-agent | data_volume)
+          case "$got" in
+            *'path: "/srv/sl-agent"'*) ;;
+            *) echo "::error::persistence.hostPath did not reach the volume:"; printf '%s\n' "$got"; exit 1 ;;
+          esac
+
+          # Off is still a choice an operator can make for a throwaway cluster.
+          got=$(render --set persistence.enabled=false | data_volume)
+          case "$got" in
+            *"emptyDir: {}"*) echo "persistence.enabled=false: emptyDir" ;;
+            *) echo "::error::persistence.enabled=false did not render an emptyDir:"; printf '%s\n' "$got"; exit 1 ;;
+          esac
+
+          # The plain manifest is the reference the chart translates.
+          want=$(printf '%s\n' \
+            '        - name: data' \
+            '          hostPath:' \
+            '            path: /var/lib/sessionlayer-agent' \
+            '            type: Directory')
+          got=$(data_volume < "$raw")
+          [ "$got" = "$want" ] || {
+            echo "::error::$raw does not keep the identity in the node directory with type Directory:"
+            printf '%s\n' "$got"
+            exit 1
+          }
+          echo "$raw: hostPath /var/lib/sessionlayer-agent, type Directory"
+
       - name: Assert the chart and the image agree on the runtime uid
         run: |
           set -euo pipefail
