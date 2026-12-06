@@ -54,6 +54,10 @@ spec:
             - --data-dir=/var/lib/sessionlayer-agent
             - --gateway-endpoint=wss://gw-a.sessionlayer:9444
             - --gateway-endpoint=wss://gw-b.sessionlayer:9444
+            # The name each Gateway enrolled under, which its certificate
+            # carries; required, one per endpoint in the same order.
+            - --gateway-server-name=gw-a
+            - --gateway-server-name=gw-b
             - --gateway-failure-domain=az-a
             - --gateway-failure-domain=az-b
             - --min-control-channels=2

@@ -100,7 +100,7 @@ so a failure domain given for one endpoint must be given for all of them.
 - --gateway-endpoint={{ .endpoint }}
 {{- end }}
 {{- range .Values.gateways }}
-- --gateway-server-name={{ required "sessionlayer-agent: give each gateway entry a serverName, the name that Gateway enrolled under and that its certificate carries. The binary's fallback is a development name, so an unset value fails the TLS handshake with nothing that names the cause." .serverName }}
+- --gateway-server-name={{ required "sessionlayer-agent: give each gateway entry a serverName, the name that Gateway enrolled under and that its certificate carries. The binary refuses to start without one, and there is no default to fall back on: the certificate carries the enrolled name, not the hostname." .serverName }}
 {{- end }}
 {{- if gt $withDomain 0 }}
 {{- range .Values.gateways }}
