@@ -549,3 +549,36 @@ async fn the_agent_never_answers_an_error_or_a_version_reject() {
         assert!(got.is_empty(), "the Agent closed without a frame: {got:?}");
     }
 }
+
+/// WebSocket Ping and Pong are transport liveness, not frames of this
+/// protocol: the preface waits through them for `HELLO_ACK`, and the Ping is
+/// answered with a Pong.
+#[tokio::test]
+async fn websocket_ping_and_pong_before_hello_ack_are_not_protocol_errors() {
+    let (mut agent, mut peer, _) = connected().await;
+    let gateway = tokio::spawn(async move {
+        expect_hello(&mut peer).await;
+        peer.send(Message::Ping(b"liveness".to_vec().into()))
+            .await
+            .unwrap();
+        peer.send(Message::Pong(b"unsolicited".to_vec().into()))
+            .await
+            .unwrap();
+        peer.send(binary(hello_ack_frame(&hello_ack(65536))))
+            .await
+            .unwrap();
+        drain(&mut peer).await
+    });
+
+    let negotiated = preface(&mut agent, Role::DialBack, TIMEOUT)
+        .await
+        .expect("a ping before HELLO_ACK does not fail the preface");
+    assert_eq!(negotiated.max_frame_bytes, 65536);
+    drop(agent);
+
+    let got = gateway.await.unwrap();
+    assert!(
+        matches!(&got[..], [Message::Pong(p)] if &p[..] == b"liveness"),
+        "exactly the Pong, and no ERROR: {got:?}"
+    );
+}

@@ -510,6 +510,30 @@ fn binary_payload(msg: Message) -> Result<Option<Vec<u8>>, GatewayError> {
     }
 }
 
+/// The next wire frame. A WebSocket Ping or Pong is transport liveness, legal
+/// in every state: it is skipped here, and the library answers a Ping with a
+/// Pong on the next read or write. A text message is a protocol error and a
+/// close ends the connection.
+pub(crate) async fn next_frame<S>(
+    ws: &mut WebSocketStream<FrameGuard<S>>,
+    what: &'static str,
+) -> Result<Vec<u8>, GatewayError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        match ws.next().await {
+            Some(Ok(msg)) => {
+                if let Some(bytes) = binary_payload(msg)? {
+                    return Ok(bytes);
+                }
+            }
+            Some(Err(e)) => return Err(GatewayError::from_read(what, e)),
+            None => return Err(GatewayError::Closed),
+        }
+    }
+}
+
 /// Runs the connection preface. A `HELLO_ACK` the Agent accepts moves the
 /// frame bound from the ceiling to the negotiated `max_frame_bytes` before this
 /// returns, so the next frame is already held to it. A protocol error is
@@ -555,16 +579,9 @@ where
             reason: e.to_string(),
         })?;
 
-    let msg = tokio::time::timeout(timeout, ws.next())
+    let bytes = tokio::time::timeout(timeout, next_frame(ws, "preface"))
         .await
-        .map_err(|_| GatewayError::Preface(format!("no HELLO_ACK within {timeout:?}")))?;
-
-    let bytes = match msg {
-        Some(Ok(m)) => binary_payload(m)?
-            .ok_or_else(|| GatewayError::Preface("expected HELLO_ACK".to_string()))?,
-        Some(Err(e)) => return Err(GatewayError::from_read("preface", e)),
-        None => return Err(GatewayError::Closed),
-    };
+        .map_err(|_| GatewayError::Preface(format!("no HELLO_ACK within {timeout:?}")))??;
 
     match wire::decode(&bytes, ver, wire::MAX_FRAME_BYTES_CEILING, role)? {
         Inbound::HelloAck(ack) => check_hello_ack(&version::WIRE_PROTOCOL_RANGE, &ack),
