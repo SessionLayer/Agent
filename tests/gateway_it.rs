@@ -955,3 +955,96 @@ async fn a_websocket_ping_is_answered_in_every_wait_state_and_never_an_error() {
     assert_eq!(gw.registrations(), 1, "the control channel never dropped");
     assert_eq!(gw.dialback_attempts(), 2);
 }
+
+/// When the renew loop goes away, its credential feed closes. That is not a
+/// rotation, and a closed feed reports "changed" every time it is asked: the
+/// control channel must neither drop nor reconnect on it.
+#[tokio::test]
+async fn a_closed_credential_feed_does_not_make_the_control_channel_reconnect() {
+    let cp = MockCp::start().await;
+    let mut gw = TestGateway::start_with(
+        &cp,
+        GwOptions {
+            // No heartbeat falls due during the test, so nothing but the feed
+            // could end the channel.
+            heartbeat_secs: 30,
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+    let (splice_addr, _) = spawn_echo_listener();
+    let (_stop, _task) = spawn_client(gateway_config(&gw, splice_addr), &renew);
+    gw.await_registration().await;
+
+    drop(renew);
+
+    // The reconnect backoff here starts at 50 ms. A channel that reconnected on
+    // the closed feed would register many times in this window, backoff or not.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        gw.registrations(),
+        1,
+        "the control channel stays up on the credential it holds"
+    );
+
+    // And it still does its job.
+    gw.send_dial_back(gw.dial_back_request(NODE, "token")).await;
+    let mut splice = tokio::time::timeout(Duration::from_secs(15), gw.await_splice())
+        .await
+        .expect("a dial-back over the channel that outlived the feed");
+    let payload = b"still reachable";
+    splice.write(payload).await;
+    assert_eq!(splice.read_exactly(payload.len()).await, payload);
+
+    // A real fault still reconnects, once, with the credential in hand.
+    gw.drop_control().await;
+    tokio::time::timeout(Duration::from_secs(15), gw.await_registration())
+        .await
+        .expect("the channel reconnects after the Gateway dropped it");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(gw.registrations(), 2, "one reconnect, and no loop after it");
+}
+
+/// The same trap on the stop signal: once its sender is gone, waiting on it
+/// returns at once, which used to cut every reconnect backoff to nothing.
+#[tokio::test]
+async fn a_dropped_stop_signal_ends_a_channel_that_cannot_connect() {
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let renew = enrolled_agent(&cp, dir.path(), NODE).await;
+
+    // Nothing listens here, so every connect attempt is a fault.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let (splice_addr, _) = spawn_echo_listener();
+    let config = GatewayConfig {
+        endpoints: vec![GatewayEndpoint {
+            url: format!("wss://{dead_addr}"),
+            failure_domain: "az-a".to_string(),
+            server_name: GATEWAY_SERVER_NAME.to_string(),
+        }],
+        splice_addr,
+        max_concurrent_splices: 32,
+        min_control_channels: 1,
+        connect_timeout: CT,
+        backoff_initial: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        drain_deadline: Duration::from_secs(10),
+    };
+
+    let (stop, task) = spawn_client(config, &renew);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !task.is_finished(),
+        "it keeps retrying while it may be stopped"
+    );
+
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("with nothing left to stop it, the client ends instead of spinning")
+        .unwrap();
+}
