@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use crate::negotiation::VersionRange;
 use crate::proto::{ComponentInfo, ProtocolVersion};
 
 pub const COMPONENT_NAME: &str = "SessionLayer Agent";
@@ -19,6 +20,9 @@ pub const PROTOCOL_MAX: ProtocolVersion = ProtocolVersion {
     minor: PROTOCOL_MINOR,
 };
 
+/// The gRPC range this Agent advertises to the Control Plane.
+pub const PROTOCOL_RANGE: VersionRange = VersionRange::new(PROTOCOL_MIN, PROTOCOL_MAX);
+
 pub const WIRE_PROTOCOL_MAJOR: u32 = 1;
 pub const WIRE_PROTOCOL_MINOR: u32 = 0;
 
@@ -31,6 +35,11 @@ pub const WIRE_PROTOCOL_MAX: ProtocolVersion = ProtocolVersion {
     major: WIRE_PROTOCOL_MAJOR,
     minor: WIRE_PROTOCOL_MINOR,
 };
+
+/// The wire range this Agent advertises to a Gateway. Independent of the gRPC
+/// range above.
+pub const WIRE_PROTOCOL_RANGE: VersionRange =
+    VersionRange::new(WIRE_PROTOCOL_MIN, WIRE_PROTOCOL_MAX);
 
 pub fn wire_component_info() -> ComponentInfo {
     ComponentInfo {

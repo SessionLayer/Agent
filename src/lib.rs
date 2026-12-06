@@ -7,6 +7,7 @@ pub mod hardening;
 pub mod identity;
 pub mod join;
 pub mod mtls;
+pub mod negotiation;
 pub mod privilege;
 mod secret;
 pub mod supervisor;
