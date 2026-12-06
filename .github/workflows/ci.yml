@@ -4,6 +4,7 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   # Nightly, so a newly published advisory or a yanked crate fails `gate`
   # within a day instead of on the next unrelated push.
@@ -15,7 +16,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
