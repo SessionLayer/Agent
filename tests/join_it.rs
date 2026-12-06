@@ -383,3 +383,166 @@ async fn renew_loop_does_not_storm_when_the_cp_issues_expired_certs() {
          condition (got generation {gen}); the floor prevents a back-to-back storm"
     );
 }
+
+/// A loop whose TTL fraction is half an hour away, so only a trigger or a retry
+/// can make it renew during a test.
+async fn far_from_its_schedule(
+    cp: &MockCp,
+    dir: &std::path::Path,
+    node: &str,
+) -> (
+    identity::RenewHandle,
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<identity::RenewOutcome>,
+) {
+    let store = IdentityStore::open(dir).unwrap();
+    let params = cp.channel_params(CT, RT);
+    let cred = identity::enroll(
+        &store,
+        &params,
+        &cp.bootstrap_anchors(),
+        &TokenJoin::new(cp.mint_token()),
+        node,
+    )
+    .await
+    .unwrap();
+    let agent_id = cred.agent_id.clone();
+
+    let renew = RenewAhead::new(
+        store,
+        RenewAheadConfig {
+            renew_ahead_fraction: 2.0 / 3.0,
+            renew_jitter_fraction: 0.0,
+            retry_backoff: Duration::from_millis(50),
+            channel: params,
+        },
+        cred,
+    );
+    let handle = renew.handle();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(renew.run(Box::pin(async move {
+        let _ = stop_rx.await;
+    })));
+    (handle, agent_id, stop_tx, task)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggered_renewal_that_fails_transiently_is_retried_after_the_backoff() {
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, agent_id, stop_tx, task) =
+        far_from_its_schedule(&cp, dir.path(), "node-hup").await;
+
+    // Nothing renews on its own here.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(cp.recorded_renew_csrs(&agent_id).is_empty());
+
+    cp.fail_next_renew(&agent_id);
+    handle.trigger().await;
+
+    until("the retry to renew", || handle.current().generation == 1).await;
+    assert_eq!(cp.recorded_generation(&agent_id), Some(1));
+
+    let csrs = cp.recorded_renew_csrs(&agent_id);
+    assert_eq!(csrs.len(), 2, "the failed attempt and one retry");
+    assert_eq!(csrs[0], csrs[1], "the retry presents the same CSR");
+
+    // One trigger is one renewal: the loop is back on its schedule.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cp.recorded_renew_csrs(&agent_id).len(), 2);
+    assert_eq!(handle.current().generation, 1);
+
+    let _ = stop_tx.send(());
+    assert_eq!(task.await.unwrap(), identity::RenewOutcome::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggered_renewal_keeps_retrying_while_the_control_plane_is_unusable() {
+    use sessionlayer_agent::negotiation::VersionRange;
+    use sessionlayer_agent::proto::ProtocolVersion;
+    use support::{Rpc, MOCK_CP_RANGE};
+
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, agent_id, stop_tx, task) =
+        far_from_its_schedule(&cp, dir.path(), "node-hup").await;
+
+    let v1_2 = ProtocolVersion { major: 1, minor: 2 };
+    cp.set_protocol_range(VersionRange::new(v1_2, v1_2));
+    let negotiated_at_enroll = cp.calls_of(Rpc::Negotiate);
+    handle.trigger().await;
+
+    until("several attempts", || {
+        cp.calls_of(Rpc::Negotiate) >= negotiated_at_enroll + 4
+    })
+    .await;
+    assert_eq!(cp.calls_of(Rpc::RenewAgentIdentity), 0);
+    assert_eq!(handle.current().generation, 0);
+
+    cp.set_protocol_range(MOCK_CP_RANGE);
+    until("the renewal once a common version exists", || {
+        handle.current().generation == 1
+    })
+    .await;
+    assert_eq!(cp.recorded_generation(&agent_id), Some(1));
+
+    let _ = stop_tx.send(());
+    assert_eq!(task.await.unwrap(), identity::RenewOutcome::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggered_renewal_that_is_refused_terminally_is_not_retried() {
+    // A clone: another holder of the credential has renewed first.
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, agent_id, _stop, task) =
+        far_from_its_schedule(&cp, dir.path(), "node-clone").await;
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        dir.path().join("identity.json"),
+        copy.path().join("identity.json"),
+    )
+    .unwrap();
+    let other = IdentityStore::open(copy.path()).unwrap();
+    let cred = other.load().unwrap().unwrap();
+    identity::renew(&other, &cp.channel_params(CT, RT), &cred)
+        .await
+        .expect("the other holder renews");
+    let before = cp.recorded_renew_csrs(&agent_id).len();
+
+    handle.trigger().await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the loop stops")
+            .unwrap(),
+        identity::RenewOutcome::CloneRefused
+    );
+    assert_eq!(cp.recorded_renew_csrs(&agent_id).len(), before + 1);
+
+    // A locked identity: repair needed.
+    let cp = MockCp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, agent_id, _stop, task) =
+        far_from_its_schedule(&cp, dir.path(), "node-locked").await;
+    cp.lock_node("node-locked");
+
+    handle.trigger().await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the loop stops")
+            .unwrap(),
+        identity::RenewOutcome::RepairNeeded
+    );
+    assert_eq!(cp.recorded_renew_csrs(&agent_id).len(), 1);
+}

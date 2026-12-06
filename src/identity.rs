@@ -708,6 +708,11 @@ impl RenewAhead {
     ) -> RenewOutcome {
         let mut just_renewed = false;
         let mut pending_kc: Option<(u64, KeypairCsr)> = None;
+        // Set when an attempt failed transiently and its backoff has passed:
+        // the next attempt is due now, whatever started the failed one. Without
+        // it a renewal the operator triggered would go back to waiting for the
+        // TTL fraction after one failure.
+        let mut retry_due = false;
         loop {
             let current = self.current_rx.borrow().clone();
             let base = compute_renew_delay(
@@ -749,17 +754,24 @@ impl RenewAhead {
             };
             just_renewed = false;
 
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => {
-                    tracing::info!("renew-ahead loop shutting down");
-                    return RenewOutcome::Shutdown;
-                }
-                _ = self.trigger_rx.recv() => {
-                    tracing::info!("renew-ahead: manual trigger");
-                }
-                _ = tokio::time::sleep(delay) => {
-                    tracing::info!(generation = current.generation, "renew-ahead: TTL fraction reached");
+            if std::mem::take(&mut retry_due) {
+                // A trigger that arrived during the backoff asks for the renewal
+                // this retry is already making.
+                let _ = self.trigger_rx.try_recv();
+                tracing::info!(generation = current.generation, "renew-ahead: retrying");
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => {
+                        tracing::info!("renew-ahead loop shutting down");
+                        return RenewOutcome::Shutdown;
+                    }
+                    _ = self.trigger_rx.recv() => {
+                        tracing::info!("renew-ahead: manual trigger");
+                    }
+                    _ = tokio::time::sleep(delay) => {
+                        tracing::info!(generation = current.generation, "renew-ahead: TTL fraction reached");
+                    }
                 }
             }
 
@@ -777,6 +789,7 @@ impl RenewAhead {
                                 random_jitter_sample(),
                             )) => {}
                         }
+                        retry_due = true;
                         continue;
                     }
                 },
@@ -827,6 +840,7 @@ impl RenewAhead {
                                 random_jitter_sample(),
                             )) => {}
                         }
+                        retry_due = true;
                     }
                     RenewalDisposition::Mismatch => {
                         tracing::error!(
