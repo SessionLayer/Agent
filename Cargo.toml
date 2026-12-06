@@ -97,7 +97,6 @@ tonic-prost-build = "0.14"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"
-testcontainers = "0.28"
 # The mock CP signs the Agent's CSRs → needs rcgen CSR parsing (`x509-parser`).
 # Kept in dev-deps only: Cargo feature-unification adds it to test builds while
 # x509-parser is a direct dependency in its own right (see the `[dependencies]`
