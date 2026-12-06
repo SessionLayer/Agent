@@ -8,7 +8,7 @@ pub const COMPONENT_NAME: &str = "SessionLayer Agent";
 pub const SEMVER: &str = env!("CARGO_PKG_VERSION");
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 1;
 
 pub const PROTOCOL_MIN: ProtocolVersion = ProtocolVersion {
     major: PROTOCOL_MAJOR,

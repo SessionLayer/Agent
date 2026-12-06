@@ -2,12 +2,17 @@
 
 pub mod gateway;
 
+use prost::Message as _;
+use sessionlayer_agent::identity::{AGENT_IDENTITY_REFUSAL_TRAILER, NO_COMMON_VERSION_TRAILER};
 use sessionlayer_agent::join::MTLS_JOIN_POP_CONTEXT;
 use sessionlayer_agent::mtls::{self, ChannelParams};
+use sessionlayer_agent::negotiation::{self, VersionRange};
 use sessionlayer_agent::proto::agent_identity_server::{AgentIdentity, AgentIdentityServer};
+use sessionlayer_agent::proto::handshake_server::{Handshake, HandshakeServer};
 use sessionlayer_agent::proto::{
-    enroll_agent_request::Proof, EnrollAgentRequest, EnrollAgentResponse,
-    RenewAgentIdentityRequest, RenewAgentIdentityResponse,
+    enroll_agent_request::Proof, AgentIdentityRefusal, AgentIdentityRefusalReason, ClientHello,
+    ComponentInfo, EnrollAgentRequest, EnrollAgentResponse, NoCommonVersion, ProtocolVersion,
+    RenewAgentIdentityRequest, RenewAgentIdentityResponse, ServerHello,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -107,6 +112,64 @@ struct MockState {
     next_id: u64,
     fail_next_renew: HashSet<String>,
     renew_csr_log: Vec<(String, Vec<u8>)>,
+    protocol_range: VersionRange,
+    selected_override: Option<ProtocolVersion>,
+    negotiate_failure: Option<tonic::Code>,
+    calls: Vec<Rpc>,
+}
+
+/// The RPCs the mock serves, as recorded in arrival order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rpc {
+    Negotiate,
+    EnrollAgent,
+    RenewAgentIdentity,
+}
+
+pub const MOCK_CP_RANGE: VersionRange = VersionRange::new(
+    ProtocolVersion { major: 1, minor: 1 },
+    ProtocolVersion { major: 1, minor: 1 },
+);
+
+fn failed_precondition_with(message: &str, trailer: &'static str, value: Vec<u8>) -> Status {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert_bin(trailer, tonic::metadata::MetadataValue::from_bytes(&value));
+    Status::with_metadata(tonic::Code::FailedPrecondition, message, metadata)
+}
+
+/// The refusal the real Control Plane sends when the two ranges share nothing.
+pub fn no_common_version_status(client: &VersionRange, server: &VersionRange) -> Status {
+    let detail = NoCommonVersion {
+        client_min: Some(client.min),
+        client_max: Some(client.max),
+        server_min: Some(server.min),
+        server_max: Some(server.max),
+    };
+    failed_precondition_with(
+        "no common protocol version",
+        NO_COMMON_VERSION_TRAILER,
+        detail.encode_to_vec(),
+    )
+}
+
+/// The refusal the real Control Plane sends on a generation mismatch.
+pub fn generation_mismatch_status() -> Status {
+    let refusal = AgentIdentityRefusal {
+        reason: AgentIdentityRefusalReason::GenerationMismatch as i32,
+    };
+    failed_precondition_with(
+        "generation mismatch (identity auto-locked)",
+        AGENT_IDENTITY_REFUSAL_TRAILER,
+        refusal.encode_to_vec(),
+    )
+}
+
+impl MockState {
+    fn check_range(&self, client: Option<&ComponentInfo>) -> Result<ProtocolVersion, Status> {
+        let client = VersionRange::advertised_by(client);
+        negotiation::resolve(&client, &self.protocol_range)
+            .ok_or_else(|| no_common_version_status(&client, &self.protocol_range))
+    }
 }
 
 #[derive(Clone)]
@@ -117,12 +180,44 @@ fn epoch(t: SystemTime) -> i64 {
 }
 
 #[tonic::async_trait]
+impl Handshake for MockSvc {
+    async fn negotiate(
+        &self,
+        request: Request<ClientHello>,
+    ) -> Result<Response<ServerHello>, Status> {
+        let mut st = self.0.lock().unwrap();
+        st.calls.push(Rpc::Negotiate);
+        if let Some(code) = st.negotiate_failure {
+            return Err(Status::new(code, "injected Negotiate failure (test hook)"));
+        }
+        let selected = match st.selected_override {
+            Some(forced) => forced,
+            None => st.check_range(request.get_ref().client.as_ref())?,
+        };
+        Ok(Response::new(ServerHello {
+            server: Some(ComponentInfo {
+                name: "Mock Control Plane".to_string(),
+                semver: "0.0.0".to_string(),
+                protocol_min: Some(st.protocol_range.min),
+                protocol_max: Some(st.protocol_range.max),
+            }),
+            selected: Some(selected),
+        }))
+    }
+}
+
+#[tonic::async_trait]
 impl AgentIdentity for MockSvc {
     async fn enroll_agent(
         &self,
         request: Request<EnrollAgentRequest>,
     ) -> Result<Response<EnrollAgentResponse>, Status> {
         let req = request.into_inner();
+        {
+            let mut st = self.0.lock().unwrap();
+            st.calls.push(Rpc::EnrollAgent);
+            st.check_range(req.client.as_ref())?;
+        }
         let node_name = req.node_name;
         let csr = req.pkcs10_csr;
         let proof = req
@@ -221,6 +316,7 @@ impl AgentIdentity for MockSvc {
         let req = request.into_inner();
 
         let mut st = self.0.lock().unwrap();
+        st.calls.push(Rpc::RenewAgentIdentity);
 
         let agent_id = st
             .leaf_to_agent
@@ -253,6 +349,8 @@ impl AgentIdentity for MockSvc {
             return Err(Status::permission_denied("identity locked"));
         }
 
+        st.check_range(req.client.as_ref())?;
+
         // The real CP validates csr.commonName() == node_name on the RENEW path too
         // (AgentRenewalService), not just enroll - so the renew CSR must carry the CN.
         // Enforce it here so a renew-CSR regression is caught.
@@ -265,9 +363,7 @@ impl AgentIdentity for MockSvc {
         if req.current_generation != generation {
             st.agents.get_mut(&agent_id).unwrap().locked = true;
             st.locked_nodes.insert(node_name);
-            return Err(Status::failed_precondition(
-                "generation mismatch (identity auto-locked)",
-            ));
+            return Err(generation_mismatch_status());
         }
 
         let new_leaf = st
@@ -334,6 +430,10 @@ impl MockCp {
             next_id: 1,
             fail_next_renew: HashSet::new(),
             renew_csr_log: Vec::new(),
+            protocol_range: MOCK_CP_RANGE,
+            selected_override: None,
+            negotiate_failure: None,
+            calls: Vec::new(),
         }));
 
         let tls = ServerTlsConfig::new()
@@ -353,6 +453,7 @@ impl MockCp {
             let _ = Server::builder()
                 .tls_config(tls)
                 .expect("server tls config")
+                .add_service(HandshakeServer::new(svc.clone()))
                 .add_service(AgentIdentityServer::new(svc))
                 .serve_with_incoming(incoming)
                 .await;
@@ -461,6 +562,31 @@ impl MockCp {
             .filter(|(id, _)| id == agent_id)
             .map(|(_, csr)| csr.clone())
             .collect()
+    }
+
+    /// The gRPC range this Control Plane supports. Negotiate, EnrollAgent and
+    /// RenewAgentIdentity all check the caller's range against it.
+    pub fn set_protocol_range(&self, range: VersionRange) {
+        self.state.lock().unwrap().protocol_range = range;
+    }
+
+    /// Answer every Negotiate with this `selected`, whatever the ranges say.
+    pub fn force_selected(&self, selected: ProtocolVersion) {
+        self.state.lock().unwrap().selected_override = Some(selected);
+    }
+
+    /// Fail every Negotiate with this status code and no trailer.
+    pub fn fail_negotiate(&self, code: tonic::Code) {
+        self.state.lock().unwrap().negotiate_failure = Some(code);
+    }
+
+    /// Every RPC served so far, in arrival order.
+    pub fn calls(&self) -> Vec<Rpc> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    pub fn calls_of(&self, rpc: Rpc) -> usize {
+        self.calls().into_iter().filter(|c| *c == rpc).count()
     }
 
     /// Issue a serverAuth leaf from the internal mTLS CA. The test Gateway uses this

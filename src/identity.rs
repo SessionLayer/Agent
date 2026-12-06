@@ -1,8 +1,11 @@
 use crate::join::{JoinError, JoinMethod, JoinProof};
 use crate::mtls::{self, ChannelParams, ClientIdentity};
+use crate::negotiation::{self, VersionRange};
 use crate::proto::agent_identity_client::AgentIdentityClient;
+use crate::proto::handshake_client::HandshakeClient;
 use crate::proto::{
-    enroll_agent_request, EnrollAgentRequest, MtlsJoinProof, OidcJoinProof,
+    enroll_agent_request, AgentIdentityRefusal, AgentIdentityRefusalReason, ClientHello,
+    EnrollAgentRequest, MtlsJoinProof, NoCommonVersion, OidcJoinProof, ProtocolVersion,
     RenewAgentIdentityRequest, TokenJoinProof,
 };
 use crate::version;
@@ -15,6 +18,13 @@ const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "identity.json";
 const MANIFEST_TMP: &str = "identity.json.tmp";
 const LOCK_NAME: &str = ".agent-identity.lock";
+
+/// The binary trailers the Control Plane attaches to a `FAILED_PRECONDITION`
+/// (handshake.proto, agent.proto): the message's full name, lowercased, plus
+/// `-bin`.
+pub const NO_COMMON_VERSION_TRAILER: &str = "sessionlayer.controlplane.v1.nocommonversion-bin";
+pub const AGENT_IDENTITY_REFUSAL_TRAILER: &str =
+    "sessionlayer.controlplane.v1.agentidentityrefusal-bin";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -41,6 +51,92 @@ pub enum IdentityError {
 
     #[error("generation mismatch: expected {expected}, Control Plane returned {got} (security event, refusing to adopt)")]
     GenerationMismatch { expected: u64, got: u64 },
+
+    #[error("version negotiation with the Control Plane failed (gRPC status {:?})", .0.code())]
+    Negotiate(tonic::Status),
+
+    #[error("no common gRPC protocol version: this Agent supports {agent}, the Control Plane supports {control_plane}")]
+    NoCommonVersion {
+        agent: VersionRange,
+        control_plane: VersionRange,
+    },
+
+    #[error("the Control Plane selected gRPC protocol version {}, outside this Agent's range {agent} (the Control Plane advertises {control_plane})", display_selected(.selected))]
+    SelectedOutsideRange {
+        selected: Option<ProtocolVersion>,
+        agent: VersionRange,
+        control_plane: VersionRange,
+    },
+}
+
+fn display_selected(selected: &Option<ProtocolVersion>) -> String {
+    match selected {
+        Some(v) => version::display_version(v),
+        None => "<unset>".to_string(),
+    }
+}
+
+fn binary_trailer<M: prost::Message + Default>(status: &tonic::Status, key: &str) -> Option<M> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    let bytes = status.metadata().get_bin(key)?.to_bytes().ok()?;
+    M::decode(bytes).ok()
+}
+
+/// The Control Plane's range, when `status` is its "no common version" refusal.
+fn no_common_version(status: &tonic::Status) -> Option<VersionRange> {
+    let detail: NoCommonVersion = binary_trailer(status, NO_COMMON_VERSION_TRAILER)?;
+    Some(VersionRange::new(
+        detail.server_min.unwrap_or_default(),
+        detail.server_max.unwrap_or_default(),
+    ))
+}
+
+fn is_generation_mismatch_refusal(status: &tonic::Status) -> bool {
+    binary_trailer::<AgentIdentityRefusal>(status, AGENT_IDENTITY_REFUSAL_TRAILER)
+        .is_some_and(|r| r.reason == AgentIdentityRefusalReason::GenerationMismatch as i32)
+}
+
+/// EnrollAgent and RenewAgentIdentity check the advertised range again, so the
+/// "no common version" refusal can come from them as well as from Negotiate.
+fn identity_rpc_error(status: tonic::Status) -> IdentityError {
+    match no_common_version(&status) {
+        Some(control_plane) => IdentityError::NoCommonVersion {
+            agent: version::PROTOCOL_RANGE,
+            control_plane,
+        },
+        None => IdentityError::Rpc(status),
+    }
+}
+
+/// Runs `Handshake.Negotiate` on `channel`. Every EnrollAgent and every
+/// RenewAgentIdentity is preceded by it, and is not made unless this returns
+/// `Ok` (fail closed).
+async fn negotiate(channel: tonic::transport::Channel) -> Result<(), IdentityError> {
+    let agent = version::PROTOCOL_RANGE;
+    let hello = HandshakeClient::new(channel)
+        .negotiate(tonic::Request::new(ClientHello {
+            client: Some(version::component_info()),
+        }))
+        .await
+        .map_err(|status| match no_common_version(&status) {
+            Some(control_plane) => IdentityError::NoCommonVersion {
+                agent,
+                control_plane,
+            },
+            None => IdentityError::Negotiate(status),
+        })?
+        .into_inner();
+
+    if !negotiation::selected_within(&agent, hello.selected.as_ref()) {
+        return Err(IdentityError::SelectedOutsideRange {
+            selected: hello.selected,
+            agent,
+            control_plane: VersionRange::advertised_by(hello.server.as_ref()),
+        });
+    }
+    Ok(())
 }
 
 /// Deliberately NOT `Debug`/`Clone`: it carries the private key.
@@ -290,6 +386,7 @@ pub async fn enroll(
     let proof = join.attest(&kc.csr_der)?;
 
     let channel = mtls::connect_bootstrap(params, bootstrap_trust_anchors_der).await?;
+    negotiate(channel.clone()).await?;
     let mut client = AgentIdentityClient::new(channel);
 
     let resp = client
@@ -299,7 +396,8 @@ pub async fn enroll(
             client: Some(version::component_info()),
             proof: Some(proof_to_proto(proof)),
         }))
-        .await?
+        .await
+        .map_err(identity_rpc_error)?
         .into_inner();
 
     if resp.generation != 0 {
@@ -352,6 +450,7 @@ pub async fn renew_with_keypair(
     kc: &KeypairCsr,
 ) -> Result<Credential, IdentityError> {
     let channel = mtls::connect_mtls(params, &current.ca_chain_der, &current.identity).await?;
+    negotiate(channel.clone()).await?;
     let mut client = AgentIdentityClient::new(channel);
 
     let resp = client
@@ -360,7 +459,8 @@ pub async fn renew_with_keypair(
             current_generation: current.generation,
             client: Some(version::component_info()),
         }))
-        .await?
+        .await
+        .map_err(identity_rpc_error)?
         .into_inner();
 
     let expected = current.generation + 1;
@@ -487,7 +587,13 @@ const RENEW_MIN_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenewOutcome {
     Shutdown,
-    GenerationMismatch { expected: u64, got: u64 },
+    GenerationMismatch {
+        expected: u64,
+        got: u64,
+    },
+    /// The Control Plane refused the renewal as a generation mismatch: another
+    /// holder of this credential has advanced the counter.
+    CloneRefused,
     RepairNeeded,
 }
 
@@ -498,9 +604,19 @@ pub enum RenewalDisposition {
     Mismatch,
 }
 
+/// A `FAILED_PRECONDITION` is a clone detection only when it carries an
+/// `AgentIdentityRefusal` naming the generation mismatch; with a
+/// `NoCommonVersion` it changed nothing and the current certificate stays valid,
+/// so it is retried. Every other one needs repair.
 pub fn classify_renew_error(err: &IdentityError) -> RenewalDisposition {
     match err {
         IdentityError::GenerationMismatch { .. } => RenewalDisposition::Mismatch,
+        IdentityError::Rpc(status) if is_generation_mismatch_refusal(status) => {
+            RenewalDisposition::Mismatch
+        }
+        IdentityError::Rpc(status) if no_common_version(status).is_some() => {
+            RenewalDisposition::Transient
+        }
         IdentityError::Rpc(status)
             if matches!(
                 status.code(),
@@ -686,7 +802,18 @@ impl RenewAhead {
                 }
                 Err(e) => match classify_renew_error(&e) {
                     RenewalDisposition::Transient => {
-                        tracing::warn!(error = %e, "renew-ahead: renewal failed transiently, will retry");
+                        if matches!(
+                            e,
+                            IdentityError::NoCommonVersion { .. }
+                                | IdentityError::SelectedOutsideRange { .. }
+                        ) {
+                            tracing::error!(
+                                error = %e,
+                                "renew-ahead: version negotiation with the Control Plane found no usable version; nothing was renewed and the current certificate stays in use until it expires - upgrade the Agent or the Control Plane. Will retry"
+                            );
+                        } else {
+                            tracing::warn!(error = %e, "renew-ahead: renewal failed transiently, will retry");
+                        }
                         // Pin this CSR to the retry: the CP may already have committed
                         // this exact request (a lost/late response), and presenting a
                         // fresh key on the retry would look identical to a clone racing
@@ -701,7 +828,14 @@ impl RenewAhead {
                             )) => {}
                         }
                     }
-                    _ => {
+                    RenewalDisposition::Mismatch => {
+                        tracing::error!(
+                            error = %e,
+                            "SECURITY: the Control Plane refused the renewal as a generation mismatch - the identity and its node are locked (possible clone); stopping renew-ahead, operator re-provision required"
+                        );
+                        return RenewOutcome::CloneRefused;
+                    }
+                    RenewalDisposition::RepairNeeded => {
                         tracing::error!(
                             error = %e,
                             "REPAIR-NEEDED: renewal rejected by the Control Plane (locked / unknown cert / stale generation) - stopping renew-ahead; re-provision required"
@@ -717,6 +851,7 @@ impl RenewAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
 
     fn epoch(now: SystemTime) -> i64 {
         now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
@@ -906,6 +1041,186 @@ mod tests {
             classify_renew_error(&IdentityError::Corrupt("bad window".to_string())),
             Transient
         );
+    }
+
+    fn failed_precondition_with(trailer: &'static str, value: &[u8]) -> tonic::Status {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert_bin(trailer, tonic::metadata::MetadataValue::from_bytes(value));
+        tonic::Status::with_metadata(tonic::Code::FailedPrecondition, "refused", metadata)
+    }
+
+    fn refusal(reason: AgentIdentityRefusalReason) -> Vec<u8> {
+        AgentIdentityRefusal {
+            reason: reason as i32,
+        }
+        .encode_to_vec()
+    }
+
+    fn no_common_version_detail() -> Vec<u8> {
+        let v = |minor| Some(ProtocolVersion { major: 1, minor });
+        NoCommonVersion {
+            client_min: v(1),
+            client_max: v(1),
+            server_min: v(2),
+            server_max: v(3),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn the_generation_mismatch_trailer_is_what_makes_a_refusal_a_clone() {
+        use RenewalDisposition::*;
+        let mismatch = refusal(AgentIdentityRefusalReason::GenerationMismatch);
+
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(failed_precondition_with(
+                AGENT_IDENTITY_REFUSAL_TRAILER,
+                &mismatch
+            ))),
+            Mismatch
+        );
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(tonic::Status::failed_precondition(
+                "generation mismatch (identity auto-locked)"
+            ))),
+            RepairNeeded,
+            "the status text is not the signal"
+        );
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(failed_precondition_with(
+                AGENT_IDENTITY_REFUSAL_TRAILER,
+                &refusal(AgentIdentityRefusalReason::Unspecified)
+            ))),
+            RepairNeeded
+        );
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(failed_precondition_with(
+                AGENT_IDENTITY_REFUSAL_TRAILER,
+                &AgentIdentityRefusal { reason: 99 }.encode_to_vec()
+            ))),
+            RepairNeeded,
+            "a reason this Agent does not know is not a clone"
+        );
+    }
+
+    #[test]
+    fn a_malformed_refusal_trailer_stays_repair_needed() {
+        for garbage in [&[0xff][..], &[0x08][..], &[0x0a, 0x05, 0x01][..]] {
+            assert_eq!(
+                classify_renew_error(&IdentityError::Rpc(failed_precondition_with(
+                    AGENT_IDENTITY_REFUSAL_TRAILER,
+                    garbage
+                ))),
+                RenewalDisposition::RepairNeeded,
+                "{garbage:02x?}"
+            );
+        }
+
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(
+            "sessionlayer.controlplane.v1.agentidentityrefusal",
+            "CAE".parse().unwrap(),
+        );
+        let ascii_twin =
+            tonic::Status::with_metadata(tonic::Code::FailedPrecondition, "refused", metadata);
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(ascii_twin)),
+            RenewalDisposition::RepairNeeded
+        );
+    }
+
+    #[test]
+    fn the_refusal_trailer_counts_only_on_failed_precondition() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert_bin(
+            AGENT_IDENTITY_REFUSAL_TRAILER,
+            tonic::metadata::MetadataValue::from_bytes(&refusal(
+                AgentIdentityRefusalReason::GenerationMismatch,
+            )),
+        );
+        let unavailable =
+            tonic::Status::with_metadata(tonic::Code::Unavailable, "restarting", metadata);
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(unavailable)),
+            RenewalDisposition::Transient
+        );
+    }
+
+    #[test]
+    fn no_common_version_is_transient_and_names_both_ranges() {
+        let status =
+            failed_precondition_with(NO_COMMON_VERSION_TRAILER, &no_common_version_detail());
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(status.clone())),
+            RenewalDisposition::Transient
+        );
+
+        let err = identity_rpc_error(status);
+        assert_eq!(classify_renew_error(&err), RenewalDisposition::Transient);
+        assert_eq!(
+            err.to_string(),
+            "no common gRPC protocol version: this Agent supports [1.1, 1.1], \
+             the Control Plane supports [1.2, 1.3]"
+        );
+
+        let selected = IdentityError::SelectedOutsideRange {
+            selected: Some(ProtocolVersion { major: 1, minor: 0 }),
+            agent: version::PROTOCOL_RANGE,
+            control_plane: version::PROTOCOL_RANGE,
+        };
+        assert_eq!(
+            classify_renew_error(&selected),
+            RenewalDisposition::Transient
+        );
+        assert!(selected
+            .to_string()
+            .contains("selected gRPC protocol version 1.0"));
+
+        assert_eq!(
+            classify_renew_error(&IdentityError::Negotiate(
+                tonic::Status::failed_precondition("x")
+            )),
+            RenewalDisposition::Transient,
+            "a failed Negotiate changed nothing"
+        );
+    }
+
+    #[test]
+    fn a_malformed_no_common_version_trailer_is_an_ordinary_refusal() {
+        let status = failed_precondition_with(NO_COMMON_VERSION_TRAILER, &[0xff]);
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(status.clone())),
+            RenewalDisposition::RepairNeeded
+        );
+        assert!(matches!(identity_rpc_error(status), IdentityError::Rpc(_)));
+    }
+
+    #[test]
+    fn a_clone_refusal_wins_over_a_version_trailer_on_the_same_status() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert_bin(
+            AGENT_IDENTITY_REFUSAL_TRAILER,
+            tonic::metadata::MetadataValue::from_bytes(&refusal(
+                AgentIdentityRefusalReason::GenerationMismatch,
+            )),
+        );
+        metadata.insert_bin(
+            NO_COMMON_VERSION_TRAILER,
+            tonic::metadata::MetadataValue::from_bytes(&no_common_version_detail()),
+        );
+        let both = tonic::Status::with_metadata(tonic::Code::FailedPrecondition, "x", metadata);
+        assert_eq!(
+            classify_renew_error(&IdentityError::Rpc(both)),
+            RenewalDisposition::Mismatch
+        );
+    }
+
+    #[test]
+    fn negotiate_error_does_not_leak_cp_message() {
+        let err = IdentityError::Negotiate(tonic::Status::unavailable("evil\n\u{1b}[2J"));
+        let disp = err.to_string();
+        assert!(!disp.contains("evil") && !disp.contains('\u{1b}'), "{disp}");
+        assert!(disp.contains("Unavailable"));
     }
 
     #[test]
