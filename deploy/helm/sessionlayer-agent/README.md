@@ -124,7 +124,7 @@ would add an API credential nothing uses.
 | `hostNetwork: false` | The splice address is loopback-only and a pod's loopback is not the node's, so the node's `sshd` is unreachable. This chart renders one container, so nothing else is listening on the pod's loopback either. |
 | `join.method` of `token` or `mtls` with no `join.existingSecret` | The chart never creates a credential. |
 | Empty `gateways` | An Agent with no Gateway endpoint joins, holds an identity and serves no session. It looks healthy and reaches nothing. |
-| A `gateways` entry without `serverName` | The binary's fallback is a development name, so an unset value fails the TLS handshake with nothing that names the cause. |
+| A `gateways` entry without `serverName` | The binary refuses `--gateway-endpoint` without `--gateway-server-name`, so the pods would only crash-loop on a usage error. There is no default: the certificate carries the name the Gateway enrolled under, not its hostname. |
 | `failureDomain` on some entries but not all | The binary aligns the endpoint flags by position and refuses a partial list. |
 | `minControlChannels` above the number of `gateways` | The Agent could never reach its own floor and would never become healthy. |
 | `terminationGracePeriodSeconds` below `drainDeadlineSecs` | See below. |
