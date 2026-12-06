@@ -32,6 +32,12 @@ Replace `gw-a.example.com` with your Gateway's agent-transport address, `gw-a`
 with the name that Gateway enrolled under, and `<the digest you verified>` with
 the digest `cosign verify` reported for `ghcr.io/sessionlayer/agent`.
 
+Each release publishes the chart, signed, to
+`oci://ghcr.io/sessionlayer/charts/sessionlayer-agent`. Its version is the Agent
+version without the `v`, and its `appVersion` is the image tag. To install a
+release without a checkout, replace the chart path above with
+`oci://ghcr.io/sessionlayer/charts/sessionlayer-agent --version 1.0.0`.
+
 `ci/production-values.yaml` is a complete values file, kept as what the chart is
 linted and schema-checked against.
 
