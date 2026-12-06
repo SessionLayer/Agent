@@ -29,6 +29,15 @@ pub const GATEWAY_SERVER_NAME: &str = "gateway";
 const CONTROL_PATH: &str = "/agent/v1/control";
 const DIALBACK_PATH: &str = "/agent/v1/dialback";
 
+/// How long any one wait in this harness may take. Each helper takes its
+/// deadline once, when the wait starts, so events or frames that are not the
+/// one it wants cannot extend it: a test fails here instead of hanging.
+const WAIT: Duration = Duration::from_secs(20);
+
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + WAIT
+}
+
 type ServerWs = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
 
 #[derive(Debug, Clone)]
@@ -129,8 +138,15 @@ impl DialBackConn {
     }
 
     pub async fn read(&mut self) -> Option<Vec<u8>> {
+        self.read_by(deadline()).await
+    }
+
+    async fn read_by(&mut self, deadline: tokio::time::Instant) -> Option<Vec<u8>> {
         loop {
-            match self.ws.next().await {
+            let next = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("no frame on the splice within {WAIT:?}"));
+            match next {
                 Some(Ok(Message::Binary(b))) => {
                     let frame = decode_frame(&b).expect("well-formed frame");
                     assert_eq!(frame.version, self.version, "frame VER must be negotiated");
@@ -156,19 +172,19 @@ impl DialBackConn {
 
     /// Everything the Agent sends from here until the connection is gone.
     pub async fn read_to_end(&mut self) -> Vec<Message> {
+        let deadline = deadline();
         let mut got = Vec::new();
-        while let Ok(Some(Ok(msg))) =
-            tokio::time::timeout(Duration::from_secs(20), self.ws.next()).await
-        {
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, self.ws.next()).await {
             got.push(msg);
         }
         got
     }
 
     pub async fn read_exactly(&mut self, want: usize) -> Vec<u8> {
+        let deadline = deadline();
         let mut got = Vec::new();
         while got.len() < want {
-            match self.read().await {
+            match self.read_by(deadline).await {
                 Some(chunk) => got.extend_from_slice(&chunk),
                 None => break,
             }
@@ -246,6 +262,7 @@ pub struct TestGateway {
     dialback_attempts: Arc<AtomicUsize>,
     pongs: Arc<AtomicUsize>,
     ws_pongs: Arc<AtomicUsize>,
+    wait: Duration,
     /// Events read from the channel while waiting for a *different* kind. The
     /// control-channel `DIAL_BACK_RESULT` and the dial-back `Spliced` arrive on
     /// separate connections and can interleave either way; buffering keeps an
@@ -412,6 +429,7 @@ impl TestGateway {
             dialback_attempts,
             pongs,
             ws_pongs,
+            wait: WAIT,
             buffered: std::collections::VecDeque::new(),
             task,
         }
@@ -433,10 +451,20 @@ impl TestGateway {
         self.dialback_attempts.load(Ordering::SeqCst)
     }
 
-    async fn recv_raw(&mut self) -> GwEvent {
-        tokio::time::timeout(Duration::from_secs(20), self.events.recv())
+    /// Shortens every wait on this Gateway, for a test of the waits themselves.
+    pub fn set_wait(&mut self, wait: Duration) {
+        self.wait = wait;
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.wait
+    }
+
+    async fn recv_by(&mut self, deadline: tokio::time::Instant, what: &str) -> GwEvent {
+        let wait = self.wait;
+        tokio::time::timeout_at(deadline, self.events.recv())
             .await
-            .expect("timed out waiting for a Gateway event")
+            .unwrap_or_else(|_| panic!("no {what} from the Gateway within {wait:?}"))
             .expect("gateway event channel closed")
     }
 
@@ -444,7 +472,7 @@ impl TestGateway {
         if let Some(e) = self.buffered.pop_front() {
             return e;
         }
-        self.recv_raw().await
+        self.recv_by(self.deadline(), "event").await
     }
 
     pub async fn await_registration(&mut self) -> AgentHello {
@@ -457,8 +485,9 @@ impl TestGateway {
                 return *h;
             }
         }
+        let deadline = self.deadline();
         loop {
-            match self.recv_raw().await {
+            match self.recv_by(deadline, "registration").await {
                 GwEvent::Registered(h) => return *h,
                 other => self.buffered.push_back(other),
             }
@@ -484,8 +513,9 @@ impl TestGateway {
                 return r;
             }
         }
+        let deadline = self.deadline();
         loop {
-            match self.recv_raw().await {
+            match self.recv_by(deadline, "DIAL_BACK_RESULT").await {
                 GwEvent::Result(r) => return r,
                 // A `DialBackFailed` (the dial-back connection ended before
                 // STREAM_OPEN) is EXPECTED alongside a failure `Result` - e.g. a
@@ -506,8 +536,9 @@ impl TestGateway {
                 return *c;
             }
         }
+        let deadline = self.deadline();
         loop {
-            match self.recv_raw().await {
+            match self.recv_by(deadline, "live splice").await {
                 GwEvent::Spliced(conn) => return *conn,
                 GwEvent::DialBackFailed(why) => panic!("dial-back failed: {why}"),
                 other => self.buffered.push_back(other),
@@ -528,10 +559,14 @@ impl TestGateway {
     }
 
     pub async fn await_agent_error(&mut self) -> (u8, WireError) {
+        let deadline = self.deadline();
         loop {
-            match self.next_event().await {
-                GwEvent::AgentError { version, error } => return (version, error),
-                _ => continue,
+            let event = match self.buffered.pop_front() {
+                Some(event) => event,
+                None => self.recv_by(deadline, "ERROR from the Agent").await,
+            };
+            if let GwEvent::AgentError { version, error } = event {
+                return (version, error);
             }
         }
     }
