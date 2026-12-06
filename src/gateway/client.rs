@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,9 +34,22 @@ struct Shared {
     splices: Arc<Semaphore>,
     reachable: Arc<AtomicUsize>,
     total_channels: usize,
+    feed_closed_logged: AtomicBool,
 }
 
 impl Shared {
+    /// The renew loop has gone away, so no rotated credential will ever arrive.
+    /// That is not a rotation: the channels stay up on the credential they hold
+    /// until it expires. Logged once, not once per channel or reconnect.
+    fn credential_feed_closed(&self) {
+        if !self.feed_closed_logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the identity renew loop has stopped publishing credentials - control \
+                 channels keep the certificate they hold and will not pick up a renewal"
+            );
+        }
+    }
+
     async fn drain(&self) {
         let permits = self.config.max_concurrent_splices as u32;
         let live = permits as usize - self.splices.available_permits();
@@ -83,6 +96,7 @@ impl GatewayClient {
                 splices,
                 reachable: Arc::new(AtomicUsize::new(0)),
                 total_channels,
+                feed_closed_logged: AtomicBool::new(false),
             }),
         })
     }
@@ -153,7 +167,14 @@ impl ControlChannel {
                     backoff = next_backoff(backoff, self.shared.config.backoff_max);
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
-                        _ = stop.changed() => {}
+                        changed = stop.changed() => {
+                            // The stop signal's sender is gone: nothing can
+                            // ask for a stop later, and waiting on it again
+                            // would return at once and skip every backoff.
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -215,6 +236,7 @@ impl ControlChannel {
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(16);
         let mut rotated = self.shared.renew.subscribe();
         rotated.mark_unchanged();
+        let mut feed_open = true;
 
         let liveness = negotiated.heartbeat_interval.saturating_mul(2);
         let mut deadline = tokio::time::Instant::now() + liveness;
@@ -225,7 +247,15 @@ impl ControlChannel {
 
                 _ = stop.changed() => return Ended::Stopped,
 
-                _ = rotated.changed() => return Ended::CredentialRotated,
+                changed = rotated.changed(), if feed_open => match changed {
+                    Ok(()) => return Ended::CredentialRotated,
+                    // A closed feed resolves at once, every time. Stop watching
+                    // it instead of reconnecting on it in a loop.
+                    Err(_) => {
+                        feed_open = false;
+                        self.shared.credential_feed_closed();
+                    }
+                },
 
                 Some(frame) = out_rx.recv() => {
                     if let Err(e) = ws.send(Message::Binary(frame.into())).await {
