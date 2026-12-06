@@ -49,15 +49,20 @@ dataDir: "/var/lib/sessionlayer-agent"
 # image bump, a rollout - which for a DaemonSet is routine.
 #
 # On, the identity is kept on the node, which is where the systemd deployment
-# keeps it too. Create the directory first, owned by the container's uid:
-# Kubernetes makes a hostPath root-owned 0755 and fsGroup does not apply to
-# one, so the Agent cannot write a directory Kubernetes created for it.
+# keeps it too. Create the directory on every node first, owned by the
+# container's uid:
 #
-#   ansible/ssh: install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
+#   install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
+#
+# type stays Directory, so a node without that directory holds its pod in
+# ContainerCreating with a "hostPath type check failed" event that names the
+# path. DirectoryOrCreate would let the kubelet create it instead, root-owned
+# 0755, and fsGroup does not apply to a hostPath: the Agent then cannot write
+# its identity and the failure moves into the container, further from its cause.
 persistence:
-  enabled: false
+  enabled: true
   hostPath: "/var/lib/sessionlayer-agent"
-  type: DirectoryOrCreate
+  type: Directory
 
 requireFullLandlock: false
 

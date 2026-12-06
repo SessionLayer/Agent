@@ -90,8 +90,21 @@ spec:
               mountPath: /var/run/secrets/sessionlayer
               readOnly: true
       volumes:
+        # The Agent's identity. An emptyDir loses it on every pod restart, and
+        # the Control Plane refuses to re-enrol a node whose identity is still
+        # active, so the pod would exit 4 and stay down. Create the directory on
+        # every node first, owned by the container's uid:
+        #
+        #   install -d -o 65532 -g 65532 -m 0700 /var/lib/sessionlayer-agent
+        #
+        # Directory, not DirectoryOrCreate: the kubelet would create it
+        # root-owned 0755, fsGroup does not apply to a hostPath, and the Agent
+        # could not write it. Without it the pod waits with a mount event that
+        # names the path.
         - name: data
-          emptyDir: {}
+          hostPath:
+            path: /var/lib/sessionlayer-agent
+            type: Directory
         - name: bootstrap-ca
           configMap:
             name: sessionlayer-bootstrap-ca

@@ -14,7 +14,28 @@ Each Agent registers its node under the Kubernetes node name. Watch them join:
   kubectl -n {{ .Release.Namespace }} logs ds/{{ include "sessionlayer-agent.fullname" . }} | grep -i join
 This pod shares the node's network namespace, which is what puts {{ .Values.spliceAddr }}
 in reach of the node's own sshd.
-{{- if not .Values.persistence.enabled }}
+{{- if .Values.persistence.enabled }}
+{{- $uid := default 65532 (default .Values.podSecurityContext.runAsUser .Values.containerSecurityContext.runAsUser) }}
+{{- $gid := default $uid (default .Values.podSecurityContext.runAsGroup .Values.containerSecurityContext.runAsGroup) }}
+
+The Agent keeps its identity in {{ .Values.persistence.hostPath }} on each node.
+Create that directory on every node, owned by the Agent's uid, before its pod
+can start there:
+
+  install -d -o {{ $uid }} -g {{ $gid }} -m 0700 {{ .Values.persistence.hostPath }}
+{{- if eq .Values.persistence.type "Directory" }}
+
+Until it exists, the pod on that node waits in ContainerCreating with a
+"hostPath type check failed" event naming the path. A node added later needs
+the same step, so put it in the node's bootstrap (cloud-init, user data or
+machine config) for any node pool that scales.
+{{- else }}
+
+persistence.type is {{ .Values.persistence.type }}: on a node without the
+directory the kubelet creates it root-owned 0755, fsGroup does not apply to a
+hostPath, and the Agent cannot write its identity there.
+{{- end }}
+{{- else }}
 
 persistence is off, so the Agent's identity is an emptyDir and does not survive
 a pod restart. The next start re-joins, the Control Plane refuses a node whose
