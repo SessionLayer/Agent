@@ -596,3 +596,27 @@ impl MockCp {
         self.state.lock().unwrap().ca.server_leaf(sans)
     }
 }
+
+/// Whether a test's external prerequisites (Docker, a fixture image) are required
+/// rather than optional. They are under CI, which GitHub Actions marks with
+/// `CI=true`: a runner that has lost Docker or cannot build a fixture must fail the
+/// gate, not pass it by not running the test.
+pub fn prerequisites_required(ci: Option<&str>) -> bool {
+    ci.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+/// A missing prerequisite under the given `CI` value: a skip, reported on stderr,
+/// or under CI a panic that fails the test.
+#[track_caller]
+pub fn missing_prerequisite_under(ci: Option<&str>, reason: &str) {
+    if prerequisites_required(ci) {
+        panic!("{reason}; CI is set, so this test must run and a missing prerequisite fails it");
+    }
+    eprintln!("skip: {reason}");
+}
+
+/// A missing prerequisite under this process's `CI`. The caller returns after it.
+#[track_caller]
+pub fn missing_prerequisite(reason: &str) {
+    missing_prerequisite_under(std::env::var("CI").ok().as_deref(), reason);
+}

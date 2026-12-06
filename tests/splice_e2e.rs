@@ -35,7 +35,7 @@ fn build_images(repo: &Path) -> bool {
     let client_ctx = repo.join("testing/docker/ssh-client");
     let (ok, log) = docker(&["build", "-q", "-t", SSHD_IMAGE, sshd_ctx.to_str().unwrap()]);
     if !ok {
-        eprintln!("skip: cannot build the sshd fixture:\n{log}");
+        support::missing_prerequisite(&format!("cannot build the sshd fixture:\n{log}"));
         return false;
     }
     let (ok, log) = docker(&[
@@ -48,7 +48,7 @@ fn build_images(repo: &Path) -> bool {
         node_ctx.to_str().unwrap(),
     ]);
     if !ok {
-        eprintln!("skip: cannot build the node image:\n{log}");
+        support::missing_prerequisite(&format!("cannot build the node image:\n{log}"));
         return false;
     }
     let (ok, log) = docker(&[
@@ -59,7 +59,7 @@ fn build_images(repo: &Path) -> bool {
         client_ctx.to_str().unwrap(),
     ]);
     if !ok {
-        eprintln!("skip: cannot build the ssh-client image:\n{log}");
+        support::missing_prerequisite(&format!("cannot build the ssh-client image:\n{log}"));
         return false;
     }
     true
@@ -93,7 +93,7 @@ impl Container {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_splices_a_real_ssh_session_into_the_nodes_own_sshd() {
     if !docker_available() {
-        eprintln!("skip: docker unavailable");
+        support::missing_prerequisite("docker unavailable");
         return;
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -318,7 +318,7 @@ async fn agent_splices_a_real_ssh_session_into_the_nodes_own_sshd() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_refuses_root_and_a_non_loopback_splice_target() {
     if !docker_available() {
-        eprintln!("skip: docker unavailable");
+        support::missing_prerequisite("docker unavailable");
         return;
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
