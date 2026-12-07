@@ -6,8 +6,10 @@
 #   preflight     the tag is a release version above every other tag;
 #                 Cargo.toml and the chart carry it; no image or chart exists for
 #                 it yet
-#   release       reproducible binary, SBOM and SHA256SUMS, each signed and
-#                 covered by provenance, uploaded to a DRAFT release
+#   release       binary built twice in the digest-pinned build image of
+#                 scripts/release-build.sh (the digests must match), SBOM and
+#                 SHA256SUMS, each signed and covered by provenance, uploaded to a
+#                 DRAFT release
 #   image         the multi-arch image, pushed as exactly :<tag>, signed, attested
 #   verify        signatures, provenance, SBOM, platforms, embedded version, tag
 #                 policy, and an anonymous pull
@@ -57,7 +59,7 @@ env:
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -96,7 +98,7 @@ jobs:
 
   release:
     needs: preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: write
@@ -107,8 +109,9 @@ jobs:
       VERSION: ${{ needs.preflight.outputs.version }}
       PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
       BIN: sessionlayer-agent
-      # The release binary is built natively on this runner; the asset name says
-      # which target that is (Q-14: <bin>-<version>-<os>-<arch>).
+      # The release binary is built for x86_64 Linux inside the pinned build image
+      # (scripts/release-build.sh); the asset name says which target that is
+      # (Q-14: <bin>-<version>-<os>-<arch>).
       TARGET: linux-amd64
     steps:
       - name: Checkout
@@ -121,11 +124,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/release-preflight.sh release-absent
 
-      - name: Install protoc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
+      # Only for the SBOM below: cargo-cyclonedx reads the lockfile and the
+      # package metadata. The release binary is not built with this toolchain.
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
@@ -137,39 +137,34 @@ jobs:
         if: github.event_name == 'push'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
-      # SOURCE_DATE_EPOCH (tagged commit) + remapping the workspace, the cargo
-      # registry, AND the double-build's alternate $RUNNER_TEMP/repro target dir
-      # (below) out of the binary make it byte-reproducible for an independent
-      # rebuilder on a different $HOME/$CARGO_HOME. The third rule exists because
-      # build.rs (tonic-prost-build) generates code under OUT_DIR - which lives
-      # under the target dir, not under $PWD - and a panic/track_caller location
-      # in that generated code embeds OUT_DIR's absolute path; without this rule
-      # the two builds' target dirs diverge and the digests never match. (Residual:
-      # the std sysroot path - bounded by pinning the exact toolchain, documented.)
-      - name: Compute deterministic build env
+      # The binary is built inside the build image scripts/release-build.sh pins by
+      # digest, with protoc from a fixed package snapshot, so the runner contributes
+      # nothing that reaches the bytes: ubuntu-latest moving from 24.04 to 26.04
+      # once changed the C startup objects in the release without any commit here.
+      # Two fresh containers must produce the same digest. The image digest, at
+      # this tag, is also what an independent rebuild uses (the provenance attests
+      # the tag's commit), and the release notes name it.
+      - name: Reproducible release build (pinned build image, twice)
         run: |
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=--remap-path-prefix=$PWD=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/registry --remap-path-prefix=$RUNNER_TEMP/repro=/build/target" >> "$GITHUB_ENV"
-
-      - name: Reproducible release build
-        run: cargo build --release --locked --bin "$BIN"
-
-      - name: Verify reproducibility (double-build digest match)
-        run: |
-          d1=$(sha256sum "target/release/$BIN" | awk '{print $1}')
-          CARGO_TARGET_DIR="$RUNNER_TEMP/repro" cargo build --release --locked --bin "$BIN"
-          d2=$(sha256sum "$RUNNER_TEMP/repro/release/$BIN" | awk '{print $1}')
+          set -euo pipefail
+          echo "BUILD_IMAGE=$(sed -n 's/^BUILD_IMAGE=//p' scripts/release-build.sh)" >> "$GITHUB_ENV"
+          scripts/release-build.sh "$RUNNER_TEMP/build-1"
+          scripts/release-build.sh "$RUNNER_TEMP/build-2"
+          d1=$(sha256sum "$RUNNER_TEMP/build-1/$BIN" | cut -d' ' -f1)
+          d2=$(sha256sum "$RUNNER_TEMP/build-2/$BIN" | cut -d' ' -f1)
           echo "digest #1: $d1"; echo "digest #2: $d2"
-          if [ "$d1" != "$d2" ]; then echo "::error::release binary is not reproducible"; exit 1; fi
-          rm -rf "$RUNNER_TEMP/repro"
+          [ "$d1" = "$d2" ] || { echo "::error::release binary is not reproducible"; exit 1; }
+          mkdir -p target/release
+          cp "$RUNNER_TEMP/build-1/$BIN" "target/release/$BIN"
 
       # Cargo.toml was checked in preflight; this checks the built bytes, which
       # are what a node runs and what --version-json reports.
       - name: Assert the binary embeds the tag's version
         run: |
           set -euo pipefail
-          [ "$(uname -sm)" = "Linux x86_64" ] || { echo "::error::built on $(uname -sm), but the asset is named $TARGET"; exit 1; }
-          embedded=$("target/release/$BIN" --version-json | jq -r '.version')
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::built on $(uname -m), but the asset is named $TARGET"; exit 1; }
+          # Run in the image it was built in, against the glibc it was linked with.
+          embedded=$(docker run --rm -v "$PWD/target/release:/bin-dir:ro" "$BUILD_IMAGE" "/bin-dir/$BIN" --version-json | jq -r '.version')
           echo "$BIN --version-json: $embedded    tag: $TAG"
           [ "$embedded" = "$VERSION" ] || { echo "::error::the binary reports version '$embedded', not $VERSION"; exit 1; }
 
@@ -255,7 +250,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          flags=(--draft --verify-tag --title "Agent $TAG" --notes "Signed, provenanced, reproducible release. Verify with \`sessionlayer-agent verify\`.")
+          notes="Signed, provenanced, reproducible release. Verify with \`sessionlayer-agent verify\`. Built in \`${BUILD_IMAGE}\`; rebuild with \`scripts/release-build.sh\` at this tag."
+          flags=(--draft --verify-tag --title "Agent $TAG" --notes "$notes")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" "${flags[@]}" release-assets/*
 
@@ -280,7 +276,7 @@ jobs:
 
   image:
     needs: [preflight, release]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -358,7 +354,7 @@ jobs:
   verify:
     needs: [preflight, image]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -529,7 +525,7 @@ jobs:
     if: >-
       !cancelled() && needs.preflight.result == 'success' &&
       (needs.verify.result == 'success' || (github.event_name != 'push' && needs.verify.result == 'skipped'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -609,7 +605,7 @@ jobs:
   verify-chart:
     needs: [preflight, chart]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -691,7 +687,7 @@ jobs:
   publish:
     needs: [preflight, release, verify, verify-chart]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
