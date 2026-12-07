@@ -17,7 +17,9 @@ test-group = 'docker-e2e'
 slow-timeout = { period = "180s", terminate-after = 2 }
 
 [profile.ci]
-retries = 1
+# No retries: a test that passes only on a second attempt is a failure, and 1.0
+# needs seven green nights with retries = 0 (EC-7).
+retries = 0
 failure-output = "immediate-final"
 
 [profile.ci.junit]
