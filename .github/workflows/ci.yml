@@ -90,6 +90,28 @@ jobs:
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo check --target aarch64-unknown-linux-gnu --locked
 
+  # The release binary is built inside the digest-pinned image of
+  # scripts/release-build.sh, which the release workflow and every independent
+  # rebuild use. Two fresh containers must produce the same digest, so
+  # non-determinism shows up on a pull request rather than on a release tag.
+  release-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Build twice in the pinned build image and compare
+        run: |
+          set -euo pipefail
+          scripts/release-build.sh "$RUNNER_TEMP/build-1"
+          scripts/release-build.sh "$RUNNER_TEMP/build-2"
+          d1=$(sha256sum "$RUNNER_TEMP/build-1/sessionlayer-agent" | cut -d' ' -f1)
+          d2=$(sha256sum "$RUNNER_TEMP/build-2/sessionlayer-agent" | cut -d' ' -f1)
+          echo "digest #1: $d1"; echo "digest #2: $d2"
+          [ "$d1" = "$d2" ] || { echo "::error::the release build is not reproducible"; exit 1; }
+          echo "highest glibc symbol version required: $(objdump -T "$RUNNER_TEMP/build-1/sessionlayer-agent" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 45
