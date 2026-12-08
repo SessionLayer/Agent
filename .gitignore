@@ -13,3 +13,6 @@ junit.xml
 *.sigstore.json
 SHA256SUMS
 !src/supply_chain/testdata/golden/*.sigstore.json
+
+# Binaries from scripts/release-build.sh, which deploy/Dockerfile copies
+/dist/

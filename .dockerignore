@@ -1,11 +1,5 @@
-target/
-.git/
-.github/
-audit/
-scripts/
-dev/
-*.md
-!README.md
-.gitignore
-.dockerignore
-junit.xml
+# The image copies the binaries scripts/release-build.sh built (see
+# deploy/Dockerfile); nothing else from the checkout reaches the builder.
+*
+!dist/linux-amd64/sessionlayer-agent
+!dist/linux-arm64/sessionlayer-agent
