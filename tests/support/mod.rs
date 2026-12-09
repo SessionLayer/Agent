@@ -21,8 +21,8 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 /// The image the Docker end-to-end tests run the agent binary in: the `FROM` of
-/// `testing/docker/agent-base/Dockerfile`, which pins it by digest and which Dependabot
-/// keeps current.
+/// `testing/docker/agent-base/Dockerfile`, which pins it by digest in the project's
+/// mirror.
 pub fn base_image() -> &'static str {
     static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     IMAGE.get_or_init(|| {
