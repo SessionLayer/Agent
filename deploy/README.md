@@ -20,10 +20,11 @@ flags in `SESSIONLAYER_AGENT_ARGS` from `/etc/sessionlayer/agent.env`.
 against the pinned trusted root before it does anything else, and it takes the
 join credential from a file delivered as a systemd credential, never inline.
 
-The container assets do not pass `--verify-self`. The binary in the image is
-compiled by the image build, not the signed release binary, so the release's
-blob signature does not cover its bytes; the image's own signature and
-provenance do. Verify the digest, then deploy the digest.
+The container assets do not pass `--verify-self`. The `linux/amd64` image
+carries the release binary itself, but a release publishes no `linux/arm64`
+binary, so no release bundle covers the binary in the arm64 image. The image's
+own signature and provenance are what cover what is in it: verify the digest,
+then deploy the digest.
 
 ## Container image
 
@@ -37,7 +38,7 @@ so neither architecture is built under emulation.
 
 | Property | Value |
 |---|---|
-| Image | `ghcr.io/sessionlayer/agent:v0.0.2` |
+| Image | `ghcr.io/sessionlayer/agent:<tag>`; there is no `:latest` |
 | Platforms | `linux/amd64`, `linux/arm64` |
 | User | `65532:65532`, numeric so `runAsNonRoot` needs no `/etc/passwd` lookup |
 | Writable path | `/var/lib/sessionlayer-agent`, declared as a `VOLUME` and owned by 65532 |
@@ -57,7 +58,7 @@ build both platforms:
 $ scripts/release-build.sh dist amd64
 $ docker build -f deploy/Dockerfile -t sessionlayer/agent:dev .
 $ docker run --rm sessionlayer/agent:dev --version
-sessionlayer-agent 0.0.2
+sessionlayer-agent 1.0.0-rc.1
 component:      SessionLayer Agent
 wire-protocol:  1.0 - 1.0  (N-1 window; contracts/wire/agent-gateway-v1.md)
 grpc-contract:  sessionlayer.controlplane.v1  (vendored common.proto + agent.proto + handshake.proto)
@@ -79,20 +80,22 @@ when both are set.
 
 The release workflow publishes both platforms on a `v*` tag, signs the index and
 every platform manifest with keyless cosign, and attaches an SPDX SBOM and SLSA
-provenance. Verify before you pull, substituting the tag you intend to deploy:
+provenance. Set `TAG` to the release you deploy, then verify before you pull:
 
 ```bash
+TAG=v1.0.0-rc.1
+
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/SessionLayer/Agent/\.github/workflows/release\.yml@refs/tags/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/sessionlayer/agent:v0.0.2
+  "ghcr.io/sessionlayer/agent:$TAG"
 
-gh attestation verify oci://ghcr.io/sessionlayer/agent:v0.0.2 \
+gh attestation verify "oci://ghcr.io/sessionlayer/agent:$TAG" \
   --repo SessionLayer/Agent \
   --signer-workflow SessionLayer/Agent/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.0.2
+  --source-ref "refs/tags/$TAG"
 
-docker pull ghcr.io/sessionlayer/agent:v0.0.2
+docker pull "ghcr.io/sessionlayer/agent:$TAG"
 ```
 
 `--signer-workflow` and `--source-ref` are not optional. Without them
