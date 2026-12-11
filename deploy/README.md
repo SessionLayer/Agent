@@ -58,7 +58,7 @@ build both platforms:
 $ scripts/release-build.sh dist amd64
 $ docker build -f deploy/Dockerfile -t sessionlayer/agent:dev .
 $ docker run --rm sessionlayer/agent:dev --version
-sessionlayer-agent 1.0.0-rc.2
+sessionlayer-agent 1.0.0-rc.3
 component:      SessionLayer Agent
 wire-protocol:  1.0 - 1.0  (N-1 window; contracts/wire/agent-gateway-v1.md)
 grpc-contract:  sessionlayer.controlplane.v1  (vendored common.proto + agent.proto + handshake.proto)
@@ -83,7 +83,7 @@ every platform manifest with keyless cosign, and attaches an SPDX SBOM and SLSA
 provenance. Set `TAG` to the release you deploy, then verify before you pull:
 
 ```bash
-TAG=v1.0.0-rc.2
+TAG=v1.0.0-rc.3
 
 cosign verify \
   --certificate-identity-regexp '^https://github\.com/SessionLayer/Agent/\.github/workflows/release\.yml@refs/tags/' \
