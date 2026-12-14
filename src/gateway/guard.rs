@@ -1,18 +1,16 @@
 //! Enforces the frame bound where the bytes arrive (agent-gateway-v1.md §2.1).
 //!
-//! The WebSocket library takes its size limits once, at connect, and the bound
-//! the Agent has to apply changes after that: the 1 MiB ceiling until it has
-//! accepted `HELLO_ACK`, the negotiated `max_frame_bytes` from the next frame on.
-//! [`FrameGuard`] sits between the TLS stream and the library and reads the
-//! WebSocket frame headers itself. A frame that would take its message past
-//! `6 +` the bound in force is refused at its header, before any of its payload
-//! is read.
+//! The WebSocket library takes its size limits once, at connect, but the bound
+//! changes: the 1 MiB ceiling until `HELLO_ACK` is accepted, then the negotiated
+//! `max_frame_bytes`. [`FrameGuard`] sits between the TLS stream and the library,
+//! reads the frame headers itself, and refuses a frame that would take its
+//! message past `6 +` the bound in force at its header, before any payload.
 //!
-//! The guard never reads ahead. It takes exactly a header from the stream, then
-//! at most that frame's payload, and it checks a header only when the library
-//! asks for the bytes behind the previous frame. The library hands a message
-//! over before it asks for more, so a frame that follows `HELLO_ACK` is always
-//! checked against the bound `HELLO_ACK` set, however the two arrived.
+//! The guard never reads ahead: exactly a header, then at most that frame's
+//! payload, and a header is checked only when the library asks for the bytes
+//! behind the previous frame. The library hands a message over before asking for
+//! more, so a frame after `HELLO_ACK` is checked against the bound `HELLO_ACK`
+//! set, however the two arrived.
 
 use std::io;
 use std::pin::Pin;

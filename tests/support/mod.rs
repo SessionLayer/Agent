@@ -365,9 +365,8 @@ impl AgentIdentity for MockSvc {
 
         st.check_range(req.client.as_ref())?;
 
-        // The real CP validates csr.commonName() == node_name on the RENEW path too
-        // (AgentRenewalService), not just enroll - so the renew CSR must carry the CN.
-        // Enforce it here so a renew-CSR regression is caught.
+        // The real CP validates csr.commonName() == node_name on RENEW too
+        // (AgentRenewalService); enforce it so a renew-CSR regression is caught.
         if csr_common_name(&req.pkcs10_csr).as_deref() != Some(node_name.as_str()) {
             return Err(Status::invalid_argument(
                 "CSR subject CN does not match identity",

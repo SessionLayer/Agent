@@ -620,10 +620,8 @@ fn terminal_identity_result(
     }
 }
 
-/// SIGHUP renews the identity now instead of at the next TTL fraction: the
-/// operator's lever after a change on the Control Plane side, or to prove the
-/// renewal path end to end. It reloads nothing else. Unhandled, SIGHUP would
-/// terminate the process.
+/// SIGHUP renews the identity now instead of at the next TTL fraction, and
+/// reloads nothing else. Unhandled, it would terminate the process.
 fn renew_on_sighup(handle: identity::RenewHandle) {
     #[cfg(unix)]
     {

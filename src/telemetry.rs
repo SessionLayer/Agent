@@ -124,8 +124,7 @@ fn otlp_pipeline() -> Option<(
     {
         Ok(e) => e,
         Err(err) => {
-            // The exporter is observability, not a security control.
-            // Fall back to local logging.
+            // Observability, not a security control: fall back to local logging.
             tracing::warn!(error = %err, "OTLP exporter unavailable - continuing with local logging only");
             return None;
         }

@@ -517,10 +517,9 @@ impl TestGateway {
         loop {
             match self.recv_by(deadline, "DIAL_BACK_RESULT").await {
                 GwEvent::Result(r) => return r,
-                // A `DialBackFailed` (the dial-back connection ended before
-                // STREAM_OPEN) is EXPECTED alongside a failure `Result` - e.g. a
+                // A `DialBackFailed` is EXPECTED alongside a failure `Result` (e.g.
                 // LocalDialFailed closes the dial-back and reports on the control
-                // channel. It is not a test failure here; keep waiting for the Result.
+                // channel); keep waiting for the Result.
                 other => self.buffered.push_back(other),
             }
         }

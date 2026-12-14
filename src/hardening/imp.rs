@@ -87,11 +87,10 @@ fn apply_landlock(plan: &HardeningPlan) -> anyhow::Result<Landlock> {
         let fd = PathFd::new(p).with_context(|| format!("data-dir {p:?} must exist"))?;
         ruleset = ruleset.add_rule(PathBeneath::new(fd, rw))?;
     }
-    // Read-only: bootstrap CA + join files. Grant the containing DIRECTORY (not the
-    // file) so a kubelet projected-token / configmap rotation - which atomically
-    // swaps the file's inode via a new `..data` dir + symlink flip - stays readable
-    // at a later re-enroll (an inode-scoped file rule would deny the rotated
-    // token). An inline token has no file → skipped.
+    // Read-only: bootstrap CA + join files. Grant the containing DIRECTORY, not the
+    // file: a kubelet projected-token/configmap rotation swaps the inode (`..data`
+    // symlink flip), which an inode-scoped rule would deny at a later re-enroll.
+    // An inline token has no file → skipped.
     for p in &plan.read_only_paths {
         let target = p
             .parent()
@@ -140,11 +139,10 @@ pub(super) fn compile_seccomp() -> anyhow::Result<(seccompiler::BpfProgram, usiz
     }
 
     // `ioctl` is arg-restricted, NOT blanket-allowed: glibc `getaddrinfo` issues
-    // `ioctl(fd, FIONREAD)` before each `recvfrom` on a UDP DNS answer, so a missing
-    // ioctl would SIGSYS-kill the Agent on its first *hostname* lookup (the numeric
-    // loopback tests skip getaddrinfo, which is how this hid). Allow only the
-    // resolver's `FIONREAD`/`FIONBIO` request codes; every other ioctl (e.g.
-    // `TIOCSTI` input injection) stays killed.
+    // `ioctl(fd, FIONREAD)` on a UDP DNS answer, so without it the first *hostname*
+    // lookup SIGSYS-kills the Agent (numeric loopback tests skip getaddrinfo, which
+    // hid this). Only `FIONREAD`/`FIONBIO` are allowed; any other (e.g. `TIOCSTI`)
+    // stays killed.
     // c_ulong == u64 on the LP64 targets, so no cast (clippy: same-type).
     let ioctl_rules = [libc::FIONREAD, libc::FIONBIO]
         .into_iter()

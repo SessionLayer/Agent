@@ -270,13 +270,10 @@ async fn locked_node_fails_closed_for_renew_and_reenroll() {
     assert!(matches!(reenroll_err, identity::IdentityError::Rpc(_)));
 }
 
-// Regression: a lost/late RenewAgentIdentity response makes the renew-ahead
-// loop retry with the SAME stale generation. The CP's fix (a replay receipt keyed
-// on the CSR public key) only helps if the Agent's retry presents the SAME CSR -
-// a fresh keypair per attempt (the pre-fix behavior) makes the retry
-// indistinguishable from a genuine clone and defeats the CP fix entirely. Assert
-// the retry after a Transient failure reuses the identical CSR, and that renewal
-// still succeeds.
+// Regression: after a lost RenewAgentIdentity response the retry carries the SAME
+// stale generation. The CP's replay receipt (keyed on the CSR public key) only
+// helps if the retry presents the SAME CSR; a fresh keypair looks like a genuine
+// clone. Assert the retry after a Transient failure reuses the CSR and succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renew_ahead_retry_reuses_the_same_csr_after_a_transient_failure() {
     let cp = MockCp::start().await;

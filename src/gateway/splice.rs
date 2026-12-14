@@ -60,14 +60,10 @@ pub async fn dial_back(
     let token = Zeroizing::new(std::mem::take(&mut req.token));
     let request_id = req.request_id.clone();
 
-    // Defence in depth for the confused-deputy invariant. The splice target
-    // is already loopback-only; here we constrain the OTHER wire-carried destination
-    // - `dial_back_endpoint`, the address the Agent connects back to. It MUST be one
-    // of the Gateways this Agent was configured to talk to. Otherwise an
-    // authenticated-but-hostile Gateway could aim the Agent's TCP connect + TLS
-    // ClientHello at any address the node can reach (a weak but real network-pivot /
-    // recon primitive), even though the TLS handshake itself would then fail closed
-    // against the pinned CA. Refuse before dialling.
+    // The other wire-carried destination, `dial_back_endpoint`, MUST be a
+    // configured Gateway. Otherwise a hostile authenticated Gateway could aim the
+    // Agent's TCP connect and TLS ClientHello at any address the node reaches
+    // (a weak network-pivot/recon primitive, though TLS then fails closed).
     let Some(gateway) = configured_endpoint(config, &req.dial_back_endpoint) else {
         tracing::warn!(
             request_id = %request_id.escape_debug(),
@@ -144,9 +140,8 @@ pub async fn dial_back(
     };
     let _ = tcp.set_nodelay(true);
 
-    // STREAM_OPEN is the Agent -> Gateway proof that the loopback connection is up:
-    // only the Agent knows when that happened, and the Gateway hands the stream to
-    // the inner leg at this point and not before.
+    // STREAM_OPEN tells the Gateway the loopback connection is up; it hands the
+    // stream to the inner leg only then.
     ws.send(Message::Binary(
         wire::out::stream_open(negotiated.version).into(),
     ))
@@ -251,11 +246,9 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
     let frame_cap = CHUNK.min(negotiated.max_frame_bytes as usize);
     let version = negotiated.version;
 
-    // A protocol error is seen by the reading direction, but the `ERROR` that
-    // answers it has to go out through the writing one. The reader raises this,
-    // and both tasks hand their half back so the connection is closed in one
-    // piece: with `ERROR` for a protocol error, with nothing at all when it was
-    // the Gateway that sent `ERROR`.
+    // The reader sees a protocol error but the answering `ERROR` must go out
+    // through the writer, so both tasks hand their half back and the connection
+    // closes in one piece (no `ERROR` when the Gateway sent it).
     let (fatal_tx, fatal_rx) = oneshot::channel::<()>();
     let mut fatal_rx = fatal_rx.fuse();
 
@@ -346,13 +339,11 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
         (reason, None)
     });
 
-    // Clean half-close: when one direction reaches EOF its task has ALREADY shut
-    // down its peer's write half (node_wr.shutdown / sink.close), so the peer sees
-    // EOF and finishes. We then let the OTHER direction drain its in-flight bytes to
-    // its own EOF rather than abort()ing it mid-flight - bounded by HALF_CLOSE_DRAIN
-    // so a peer that half-closes without reciprocating cannot pin the splice (and
-    // its concurrency permit) open. The grace only starts once the first direction
-    // has ended, so it never truncates a live session.
+    // Clean half-close: the task that hit EOF has already shut its peer's write
+    // half, so the OTHER direction drains in-flight bytes instead of being aborted,
+    // bounded by HALF_CLOSE_DRAIN so a peer that never reciprocates cannot pin the
+    // splice and its concurrency permit. The grace starts only after the first
+    // direction ends.
     let (mut to_node, mut to_gateway) = (to_node, to_gateway);
     let (reason, fatal, sink) = tokio::select! {
         r = &mut to_node => {
@@ -371,8 +362,6 @@ async fn splice(ws: GatewayWs, tcp: TcpStream, negotiated: Negotiated) -> Stream
         }
     };
 
-    // Either task may be seen to finish first, so the halves are collected from
-    // both before the connection is closed.
     if let (Some((stream, answer)), Some(sink)) = (fatal, sink) {
         if let Ok(mut ws) = sink.reunite(stream) {
             if answer {

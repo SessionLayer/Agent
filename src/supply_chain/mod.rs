@@ -76,9 +76,9 @@ pub fn verify_binary(
     }
     rekor::require_body_binds(blob_entry, &digest_hex)?;
 
-    // The version is the SAN suffix after the pinned `…@refs/tags/v` prefix - it
-    // rides on the identity we just authenticated, so it is trustworthy input to
-    // the anti-rollback check (never taken from the binary/filename).
+    // The version is the SAN suffix after the pinned `…@refs/tags/v` prefix: it
+    // rides on the authenticated identity, so the anti-rollback check can trust
+    // it (never the binary or filename).
     let san = prov_leaf.san.unwrap_or_default();
     let version = san
         .strip_prefix(&policy.workflow_ref_prefix)
@@ -177,10 +177,9 @@ fn check_provenance(
             )))
         }
     }
-    // Match the repo URI exactly or as a path prefix (`…/Agent` or
-    // `…/Agent/.github/workflows/…`), never a bare substring (`…/Agent-evil`
-    // must not match). The authoritative repo gate is still the `==` on the
-    // Fulcio source-repo OID in `verify_identity`; this is defence-in-depth.
+    // Exact URI or path prefix, never a bare substring (`…/Agent-evil` must not
+    // match). The authoritative gate is the `==` on the Fulcio source-repo OID
+    // in `verify_identity`; this is defence-in-depth.
     let repo = &policy.source_repo_uri;
     let repo_matches = |r: &String| {
         r == repo

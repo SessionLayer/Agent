@@ -39,9 +39,8 @@ pub enum MsgType {
 
 impl MsgType {
     fn from_u8(v: u8) -> Option<Self> {
-        // 0x40 NODE_STATUS, 0x50 CREDENTIAL_ROTATE and 0x7F GOAWAY are *reserved*
-        // and MUST be rejected as protocol errors until they are defined; falling
-        // through to `None` is exactly that.
+        // 0x40 NODE_STATUS, 0x50 CREDENTIAL_ROTATE and 0x7F GOAWAY are reserved:
+        // `None` rejects them as protocol errors until defined.
         Some(match v {
             0x01 => Self::Hello,
             0x02 => Self::HelloAck,
