@@ -627,7 +627,7 @@ pub fn missing_prerequisite_under(ci: Option<&str>, reason: &str) {
     eprintln!("skip: {reason}");
 }
 
-/// The caller returns after it.
+/// A missing prerequisite under this process's `CI`. The caller returns after it.
 #[track_caller]
 pub fn missing_prerequisite(reason: &str) {
     missing_prerequisite_under(std::env::var("CI").ok().as_deref(), reason);
