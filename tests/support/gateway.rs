@@ -552,7 +552,6 @@ impl TestGateway {
         tx.send(Cmd::Send(frame)).await.expect("control channel up");
     }
 
-    /// Sends a WebSocket message on the control channel as it is.
     pub async fn send_control_raw(&self, msg: Message) {
         let tx = self.current_control().await;
         tx.send(Cmd::Raw(msg)).await.expect("control channel up");

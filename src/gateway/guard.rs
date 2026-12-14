@@ -54,7 +54,6 @@ impl FrameBound {
     }
 }
 
-/// Why the guard refused a WebSocket frame at its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a WebSocket frame would bring its message to {len} bytes, above the {limit} allowed")]
 pub struct FrameRefused {
@@ -132,8 +131,6 @@ impl<S> FrameGuard<S> {
         2 + extended + mask
     }
 
-    /// Checks a complete header against the bound in force and returns the
-    /// payload length it declares.
     fn admit(&mut self) -> Result<u64, FrameRefused> {
         let fin = self.header[0] & 0x80 != 0;
         let control = self.header[0] & 0x08 != 0;
@@ -177,7 +174,6 @@ impl<S: AsyncRead + Unpin> FrameGuard<S> {
     }
 }
 
-/// Reads at most `limit` bytes from `inner` into `out`.
 fn poll_read_limited<S: AsyncRead + Unpin>(
     inner: &mut S,
     cx: &mut Context<'_>,

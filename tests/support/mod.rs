@@ -594,7 +594,6 @@ impl MockCp {
         self.state.lock().unwrap().negotiate_failure = Some(code);
     }
 
-    /// Every RPC served so far, in arrival order.
     pub fn calls(&self) -> Vec<Rpc> {
         self.state.lock().unwrap().calls.clone()
     }
@@ -629,7 +628,7 @@ pub fn missing_prerequisite_under(ci: Option<&str>, reason: &str) {
     eprintln!("skip: {reason}");
 }
 
-/// A missing prerequisite under this process's `CI`. The caller returns after it.
+/// The caller returns after it.
 #[track_caller]
 pub fn missing_prerequisite(reason: &str) {
     missing_prerequisite_under(std::env::var("CI").ok().as_deref(), reason);
