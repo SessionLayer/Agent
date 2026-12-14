@@ -101,12 +101,10 @@ impl TrustRoot {
             }
         }
 
-        // Declared-but-none-usable is a broken trust root, not "no CT" - e.g. the
-        // Sigstore CT log rotates to a key type this P-256 parser cannot decode, or
-        // a malformed key. Skipping it would silently disable SCT (fail OPEN in the
-        // exact control this hardens), so fail closed at load. An empty-DECLARED
-        // ctlogs stays "SCT optional" (sigstore-go compat) but is warned + enforced
-        // per-policy at verify time.
+        // Declared-but-none-usable (e.g. a rotated key type this P-256 parser
+        // cannot decode) is a broken trust root, not "no CT": skipping it would
+        // silently disable SCT, so fail closed at load. An empty declared ctlogs
+        // stays "SCT optional" (sigstore-go compat), enforced per-policy at verify.
         if !tr.ctlogs.is_empty() && ctlog_keys.is_empty() {
             return Err(VerifyError::TrustAnchor(
                 "trusted_root.json declares CT logs but none are usable (unsupported key type \

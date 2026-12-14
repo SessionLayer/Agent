@@ -246,15 +246,12 @@ pub fn generate_keypair_and_csr(node_name: &str) -> Result<KeypairCsr, IdentityE
     })
 }
 
-/// The advisory lock is held for the lifetime of the process: the underlying
-/// `RwLock<File>` is intentionally leaked to obtain a `'static` write guard (one
-/// tiny allocation per process, released when the process exits). This guarantees
-/// a second Agent process cannot open the same data-dir and race the generation
-/// counter.
+/// Holds an advisory lock for the life of the process, so a second Agent cannot
+/// open the same data-dir and race the generation counter. The `RwLock<File>` is
+/// deliberately leaked to get a `'static` write guard.
 ///
-/// The lock is `flock`-based, which is per-open-file-description and works within
-/// a single host; it is a no-op / unreliable on some network filesystems, so the
-/// data-dir MUST be node-local.
+/// `flock` is unreliable on some network filesystems: the data-dir MUST be
+/// node-local.
 pub struct IdentityStore {
     data_dir: PathBuf,
     _lock: fd_lock::RwLockWriteGuard<'static, std::fs::File>,
@@ -580,10 +577,9 @@ fn validated_window(nb: i64, na: i64) -> Result<(SystemTime, SystemTime), Identi
 
 const RENEW_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Why the renew-ahead loop stopped, so the caller can choose a distinct process
-/// exit status. A terminal/security stop MUST NOT look like a clean shutdown:
-/// otherwise an orchestrator sees exit 0 and silently restarts into a slow
-/// crash-loop with no operator signal.
+/// Why the renew-ahead loop stopped, so the caller can pick a distinct exit
+/// status. A terminal stop MUST NOT look like a clean shutdown: exit 0 would let
+/// an orchestrator restart into a silent slow crash-loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenewOutcome {
     Shutdown,
@@ -708,10 +704,9 @@ impl RenewAhead {
     ) -> RenewOutcome {
         let mut just_renewed = false;
         let mut pending_kc: Option<(u64, KeypairCsr)> = None;
-        // Set when an attempt failed transiently and its backoff has passed:
-        // the next attempt is due now, whatever started the failed one. Without
-        // it a renewal the operator triggered would go back to waiting for the
-        // TTL fraction after one failure.
+        // After a transient failure and its backoff the next attempt is due now,
+        // whatever started the failed one; else an operator-triggered renewal
+        // would fall back to waiting for the TTL fraction.
         let mut retry_due = false;
         loop {
             let current = self.current_rx.borrow().clone();
@@ -729,14 +724,11 @@ impl RenewAhead {
                     .duration_since(SystemTime::now())
                     .unwrap_or(Duration::ZERO);
                 if remaining.is_zero() {
-                    // The CP just issued a cert that is ALREADY expired against THIS
-                    // node's clock (persistent skew / a TTL shorter than the skew
-                    // backdate). Deliberate call - retry, NOT terminal (RepairNeeded):
-                    // (1) it is usually transient (NTP recovery, a VM snapshot/clock
-                    // settling), and exiting would turn a recoverable clock blip into a
-                    // re-provision incident; (2) the cause may be the CP's clock, not
-                    // this node's, so a terminal exit would take down healthy agents
-                    // fleet-wide the moment a CP clock jumps ahead.
+                    // The cert is already expired against THIS node's clock. Retry,
+                    // deliberately NOT terminal (RepairNeeded): it is usually
+                    // transient (NTP recovery, VM clock settling), and the cause may
+                    // be the CP's clock, where a terminal exit would take down
+                    // healthy agents fleet-wide when it jumps ahead.
                     tracing::error!(
                         generation = current.generation,
                         floor_secs = RENEW_MIN_INTERVAL.as_secs(),
@@ -827,10 +819,8 @@ impl RenewAhead {
                         } else {
                             tracing::warn!(error = %e, "renew-ahead: renewal failed transiently, will retry");
                         }
-                        // Pin this CSR to the retry: the CP may already have committed
-                        // this exact request (a lost/late response), and presenting a
-                        // fresh key on the retry would look identical to a clone racing
-                        // the old generation.
+                        // Pin this CSR to the retry: the CP may have committed it already
+                        // (lost response), and a fresh key would look like a clone.
                         pending_kc = Some((current.generation, kc));
                         tokio::select! {
                             biased;
@@ -995,10 +985,8 @@ mod tests {
         assert!(!disp.contains('\u{1b}'));
         assert!(disp.contains("PermissionDenied"));
 
-        // (b) The `main.rs` enroll/renew boundary wrap MUST flatten to the
-        // code-only Display (`anyhow!("… {e}")`) and carry NO `tonic::Status`
-        // source. Using `.context(_)` instead would keep the Status as `source()`,
-        // and the source-chain-walking Debug print would emit the CP message.
+        // The `main.rs` boundary wrap MUST flatten to the code-only Display: `.context(_)`
+        // would keep the Status as `source()` and the Debug print would emit the CP message.
         let wrapped = anyhow::anyhow!("agent enrollment failed: {err}");
         let dbg = format!("{wrapped:?}");
         assert!(

@@ -585,13 +585,11 @@ async fn maybe_startup_renew(
     }
 }
 
-/// A fresh enrollment and a startup renewal can both hit the same terminal CP
-/// refusal the renew-ahead loop already classifies via `classify_renew_error`
-/// (locked identity, stale generation, possible clone). Route both through it
-/// too, so the refusal exits 3/4 here exactly like it does mid-loop, instead of
-/// collapsing into the generic "transient" exit 1 - that erasure is what let a
-/// locked/cloned node crash-loop invisibly, indistinguishable from an ordinary
-/// blip.
+/// Enrollment and a startup renewal can hit the same terminal CP refusals the
+/// renew-ahead loop classifies (locked identity, stale generation, possible
+/// clone). They go through `classify_renew_error` too, so the refusal exits 3/4
+/// as mid-loop instead of the generic "transient" exit 1, which let a
+/// locked/cloned node crash-loop indistinguishably from an ordinary blip.
 fn terminal_identity_result(
     error: identity::IdentityError,
     phase: &str,
@@ -622,10 +620,8 @@ fn terminal_identity_result(
     }
 }
 
-/// SIGHUP renews the identity now instead of at the next TTL fraction: the
-/// operator's lever after a change on the Control Plane side, or to prove the
-/// renewal path end to end. It reloads nothing else. Unhandled, SIGHUP would
-/// terminate the process.
+/// SIGHUP renews the identity now instead of at the next TTL fraction, and
+/// reloads nothing else. Unhandled, it would terminate the process.
 fn renew_on_sighup(handle: identity::RenewHandle) {
     #[cfg(unix)]
     {

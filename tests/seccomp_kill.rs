@@ -97,11 +97,9 @@ fn ioctl_is_arg_restricted_to_the_resolver_requests() {
 
 #[test]
 fn glibc_hostname_resolution_survives_the_filter() {
-    // The real-path guard the numeric-loopback E2E could never give: resolving a
-    // HOSTNAME under the production filter must NOT self-KILL (127.0.0.1 literals
-    // skip getaddrinfo, which is exactly how the earlier gap hid). The only failure
-    // mode here is a seccomp SIGSYS - a network/DNS failure returns an error, not a
-    // kill, so there is no false failure where DNS is unavailable.
+    // Resolving a HOSTNAME under the production filter must NOT self-KILL; the
+    // numeric-loopback E2E skips getaddrinfo and could not catch it. Only a seccomp
+    // SIGSYS fails here: a DNS failure is an error, not a kill.
     use std::net::ToSocketAddrs;
     // Pre-warm NSS + the allocator in the parent so the forked child reuses loaded
     // libraries (fork-safety: minimise child heap churn).

@@ -452,16 +452,13 @@ fn accepts_valid_release() {
     assert_eq!(ok.version.as_deref(), Some("1.2.3"));
 }
 
-/// p256 0.14 / ecdsa 0.17 moved the low-S check into `verify_prehashed`, gated on
-/// `EcdsaCurve::NORMALIZE_S` - but `NistP256`'s impl is `const NORMALIZE_S: bool =
-/// false`, same as ecdsa 0.16.9 (which had no low-S check at all). So the
-/// malleable "flipped" sibling of a valid signature (`s' = n - s`, still a valid
-/// signature over the same message under RFC 6979/ECDSA math) must still verify
-/// on P-256, exactly as it did before the bump. None of our call sites
-/// (cosign blob, DSSE, Rekor SET, SCT) treat signature bytes as a
-/// uniqueness/idempotency key, so this is safe - but it must be pinned down so a
-/// future RustCrypto release that quietly starts enforcing low-S for P-256 fails
-/// this test instead of silently rejecting previously-valid production signatures.
+/// p256 0.14 / ecdsa 0.17 gate the low-S check on `EcdsaCurve::NORMALIZE_S`, which
+/// `NistP256` sets to `false` (as ecdsa 0.16.9, with no check at all). So the
+/// malleable flipped sibling (`s' = n - s`) of a valid signature must still verify
+/// on P-256. No call site (cosign blob, DSSE, Rekor SET, SCT) uses signature
+/// bytes as a uniqueness key, so this is safe; the test makes a future RustCrypto
+/// release that starts enforcing low-S fail here instead of silently rejecting
+/// previously-valid production signatures.
 #[test]
 fn high_s_malleable_signature_still_verifies_p256_enforces_no_low_s() {
     use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
@@ -922,9 +919,8 @@ fn install_never_writes_an_unverified_binary() {
 fn install_writes_verified_bytes_under_concurrent_mutation() {
     // TOCTOU regression: install must write the exact bytes it VERIFIED, never a
     // second read of the candidate path. A mutator thread rewrites the candidate
-    // between (and during) install calls; every install that returns Ok MUST have
-    // written content whose digest equals the verified digest. The old re-read
-    // (`fs::copy(candidate,..)`) would sometimes install garbage under this race.
+    // during install calls; every Ok install MUST have written the verified digest.
+    // The old `fs::copy(candidate,..)` re-read would sometimes install garbage.
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -1119,15 +1115,11 @@ fn golden_bundle_verifies_and_rejects_tampering() {
     );
 }
 
-/// The golden battery above tamper-tests the pinned CT-log key by nothing more
-/// than the generic `flip_b64` (only on `certificate`/`SET`, never on the
-/// trust root itself). A single byte flipped in a P-256 SPKI DER key usually
-/// makes it fail to *parse*, which is refused by `trust.rs`'s "no usable
-/// ctlog keys" fail-closed check - a different code path from `sct.rs`'s
-/// actual `Verifier::verify` signature check. Swap in a syntactically valid
-/// but different key instead, so this is refused for the SCT-verification
-/// reason specifically: a tampered SCT that is refused only incidentally
-/// proves nothing about SCT verification.
+/// A byte flipped in a P-256 SPKI DER key usually fails to *parse*, which
+/// `trust.rs`'s "no usable ctlog keys" check refuses: a different path from
+/// `sct.rs`'s `Verifier::verify`. Swap in a valid but different key so the
+/// refusal is for the SCT signature specifically; an incidental refusal proves
+/// nothing about SCT verification.
 #[test]
 fn golden_bundle_sct_rejected_by_verification_not_by_an_unusable_key() {
     let binary = golden_bytes("agent-binary");

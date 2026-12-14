@@ -146,10 +146,9 @@ impl ControlChannel {
     async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut backoff = self.shared.config.backoff_initial;
         // A rotation closes the channel on purpose to reconnect with the new
-        // certificate. Its place in the reachable count is held over that
-        // reconnect, so a renewal is not reported as the node going unreachable:
-        // the new channel takes the place over once it registers, and a
-        // reconnect that fails gives it up, which reports a real loss as before.
+        // certificate. It keeps its place in the reachable count over that
+        // reconnect, so a renewal is not reported as unreachable; a failed
+        // reconnect gives the place up and reports the loss.
         let mut rotating: Option<Reachability<'_>> = None;
         while !*stop.borrow() {
             let cred = self.shared.renew.current();
@@ -183,9 +182,8 @@ impl ControlChannel {
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         changed = stop.changed() => {
-                            // The stop signal's sender is gone: nothing can
-                            // ask for a stop later, and waiting on it again
-                            // would return at once and skip every backoff.
+                            // Sender gone: waiting on it again would return at
+                            // once and skip every backoff.
                             if changed.is_err() {
                                 break;
                             }
